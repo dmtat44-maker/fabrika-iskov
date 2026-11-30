@@ -27,11 +27,20 @@
     }).join('') : `<div class="empty-news"><span>НОВОСТНАЯ ЛЕНТА</span><h3>Готовим первые публикации</h3><p>Раздел создан для актуальных новостей и разбора судебной практики. До проверки материала редакцией мы не выдаём неподтверждённую информацию за новость.</p></div><div class="news-explainer"><b>!</b><p>Здесь появятся понятные объяснения: что произошло, кого затронет и какие действия нужны.</p></div>`;
   }
   function renderLaws() {
-    const laws = content.laws || [];
-    $('laws-list').innerHTML = laws.length ? laws.map(item => {
+    const laws = [...(content.laws || [])].sort((a,b) => String(b.date || '').localeCompare(String(a.date || '')));
+    const target = $('laws-list');
+    if (!laws.length) { target.innerHTML = `<article class="law-entry"><h3>Готовим подборку изменений</h3><p>Проверенные поправки и ссылки на тексты законов появятся здесь.</p></article>`; return; }
+    const groups = new Map();
+    for (const item of laws) {
+      const year = /^\d{4}-/.test(item.date || '') ? item.date.slice(0,4) : 'Без даты';
+      if (!groups.has(year)) groups.set(year, []);
+      groups.get(year).push(item);
+    }
+    const card = item => {
       const url = safeHttpUrl(item.url);
       return `<article class="law-entry"><div class="law-meta"><span>${esc(item.type)}</span><time datetime="${esc(item.date)}">С ${esc(dateRu(item.date))}</time></div><h3>${esc(item.title)}</h3><p>${esc(item.description)}</p>${url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(item.source)} ↗</a>` : ''}</article>`;
-    }).join('') : `<article class="law-entry"><h3>Готовим подборку изменений</h3><p>Проверенные поправки и ссылки на тексты законов появятся здесь.</p></article>`;
+    };
+    target.innerHTML = [...groups.entries()].map(([year,items]) => `<details class="law-year faq-item"><summary><strong>${esc(year)}${year === 'Без даты' ? '' : ' год'}</strong> <span class="law-year-count">(${items.length})</span></summary><div class="laws-list">${items.map(card).join('')}</div></details>`).join('');
   }
   function renderFaq() {
     $('faq-list').innerHTML = (content.faq || []).map((item, index) => `<details class="faq-item" ${index===0?'open':''}><summary>${esc(item.question)}</summary><p>${esc(item.answer)}</p></details>`).join('');
