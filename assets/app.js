@@ -61,6 +61,26 @@
     }
     $('form-dialog').showModal();
   }
+
+  function initCollapsibles() {
+    const button = $('laws-toggle');
+    const panel = $('laws-content');
+    if (!button || !panel) return;
+    const text = button.querySelector('.section-toggle__text');
+    const icon = button.querySelector('.section-toggle__icon');
+    const sync = () => {
+      const expanded = button.getAttribute('aria-expanded') === 'true';
+      panel.hidden = !expanded;
+      if (text) text.textContent = expanded ? 'Свернуть изменения законодательства' : 'Показать изменения законодательства';
+      if (icon) icon.textContent = expanded ? '−' : '+';
+    };
+    sync();
+    button.addEventListener('click', () => {
+      button.setAttribute('aria-expanded', String(button.getAttribute('aria-expanded') !== 'true'));
+      sync();
+    });
+  }
+
   document.addEventListener('click', (e) => {
     const filter = e.target.closest('[data-filter]');
     if (filter) {
@@ -78,5 +98,5 @@
   document.querySelectorAll('dialog').forEach(d => d.addEventListener('click', (e) => {if (e.target === d) d.close();}));
   $('menu-toggle').addEventListener('click', () => { const isOpen = $('main-nav').classList.toggle('is-open'); $('menu-toggle').setAttribute('aria-expanded', String(isOpen)); });
   $('current-year').textContent = new Date().getFullYear();
-  renderStories();renderNews();renderLaws();renderFaq();
+  renderStories();renderNews();renderLaws();renderFaq();initCollapsibles();
 })();
