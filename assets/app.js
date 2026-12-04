@@ -45,9 +45,15 @@
   function renderFaq() {
     $('faq-list').innerHTML = (content.faq || []).map((item, index) => `<details class="faq-item" ${index===0?'open':''}><summary>${esc(item.question)}</summary><p>${esc(item.answer)}</p></details>`).join('');
   }
+  function linkStoryNote(note) {
+    return String(note ?? '').split(/(https:\/\/[^\s<>]+)/g).map((part, i) => {
+      const url = i % 2 ? safeHttpUrl(part) : null;
+      return url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" style="text-decoration:underline;overflow-wrap:anywhere">${esc(part)}</a>` : esc(part);
+    }).join('');
+  }
   function openStory(id) {
     const story = (content.stories || []).find(x => x.id === id); if (!story) return;
-    $('story-dialog-content').innerHTML = `<span class="story-meta">ИСТОРИЯ № ${esc(story.id)} · ${esc(story.categoryLabel)}</span><h2 id="story-dialog-title">${esc(story.title)}</h2><p class="dialog-story-text">${esc(story.scenario)}</p><span class="dialog-section-label">НА ЧТО ОБРАТИТЬ ВНИМАНИЕ</span><ol class="dialog-checklist">${story.checklist.map(item=>`<li>${esc(item)}</li>`).join('')}</ol><div class="dialog-footnote">${esc(story.note)}</div><button class="button button--dark dialog-form-cta" data-open-form="consultation">Обсудить похожую ситуацию <span>↗</span></button>`;
+    $('story-dialog-content').innerHTML = `<span class="story-meta">ИСТОРИЯ № ${esc(story.id)} · ${esc(story.categoryLabel)}</span><h2 id="story-dialog-title">${esc(story.title)}</h2><p class="dialog-story-text">${esc(story.scenario)}</p><span class="dialog-section-label">НА ЧТО ОБРАТИТЬ ВНИМАНИЕ</span><ol class="dialog-checklist">${story.checklist.map(item=>`<li>${esc(item)}</li>`).join('')}</ol><div class="dialog-footnote">${linkStoryNote(story.note)}</div><button class="button button--dark dialog-form-cta" data-open-form="consultation">Обсудить похожую ситуацию <span>↗</span></button>`;
     $('story-dialog').showModal();
   }
   const serviceTexts = {
