@@ -8,3 +8,14 @@
 /* Compact editorial cards */
 .stories-grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}.story-art{height:110px}.story-illustration{width:125px;height:95px}.story-art .case-badge{left:12px;top:10px;font-size:8px;padding:6px 8px}.story-art .story-number{font-size:50px;right:12px;bottom:2px}.story-body{padding:16px 18px}.story-body h3{font-size:20px;line-height:1.2;margin:8px 0}.story-body p{font-size:12px;line-height:1.55;margin-bottom:8px}.story-footer{padding-top:10px;margin-top:8px;gap:8px;flex-wrap:wrap}.story-meta{font-size:9px;letter-spacing:.07em}.chip{padding:8px 12px}.news-card{padding:18px;min-height:0}.news-card h3{font-size:18px;margin:10px 0 8px}.news-card p{margin-bottom:10px}.news-card__meta{letter-spacing:.05em}.law-year-count{font-size:12px;color:#637379;font-weight:400}.law-year>.laws-list{padding-bottom:14px}.law-entry{padding:16px 18px}.law-entry h3{font-size:18px;margin:8px 0 6px}.law-entry p{margin-bottom:8px}.source-panel{align-self:start}
 @media(max-width:850px){.stories-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:580px){.stories-grid{grid-template-columns:1fr}.story-card{display:grid;grid-template-columns:80px minmax(0,1fr)}.story-art{height:100%;min-height:130px}.story-illustration{width:75px;height:75px}.story-art .case-badge{display:none}.story-art .story-number{font-size:32px;right:5px}.story-body{padding:12px}.story-body h3{font-size:17px}.story-body p{font-size:12px}.story-footer small{font-size:10px}}
+
+
+/* Readable story dialogs */
+.site-dialog{background:#fff;color:#152e38}
+.dialog-content h2{color:#102d38;font-weight:800;font-size:clamp(28px,4vw,42px);line-height:1.16;letter-spacing:-.025em}
+.site-dialog .story-meta,.site-dialog .eyebrow,.dialog-section-label{color:#78502d;font-weight:800;font-size:12px;letter-spacing:.065em}
+.dialog-story-text,.dialog-checklist,.dialog-content .dialog-lead{color:#263b44;font-size:17px;font-weight:500;line-height:1.75}
+.dialog-checklist li{margin-bottom:12px}
+.dialog-footnote{background:#f2f4f3;border:1px solid #d5ded9;color:#30444c;font-size:15px;font-weight:500;line-height:1.7;overflow-wrap:anywhere;border-radius:8px}
+.dialog-content .button{font-size:15px;font-weight:700;white-space:normal}
+@media(max-width:580px){.dialog-content h2{font-size:29px}.dialog-story-text,.dialog-checklist,.dialog-content .dialog-lead{font-size:16px;line-height:1.7}.dialog-footnote{font-size:14px}}
