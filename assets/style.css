@@ -10,12 +10,15 @@
 @media(max-width:850px){.stories-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:580px){.stories-grid{grid-template-columns:1fr}.story-card{display:grid;grid-template-columns:80px minmax(0,1fr)}.story-art{height:100%;min-height:130px}.story-illustration{width:75px;height:75px}.story-art .case-badge{display:none}.story-art .story-number{font-size:32px;right:5px}.story-body{padding:12px}.story-body h3{font-size:17px}.story-body p{font-size:12px}.story-footer small{font-size:10px}}
 
 
-/* Readable story dialogs */
-.site-dialog{background:#fff;color:#152e38}
-.dialog-content h2{color:#102d38;font-weight:800;font-size:clamp(28px,4vw,42px);line-height:1.16;letter-spacing:-.025em}
-.site-dialog .story-meta,.site-dialog .eyebrow,.dialog-section-label{color:#78502d;font-weight:800;font-size:12px;letter-spacing:.065em}
-.dialog-story-text,.dialog-checklist,.dialog-content .dialog-lead{color:#263b44;font-size:17px;font-weight:500;line-height:1.75}
-.dialog-checklist li{margin-bottom:12px}
-.dialog-footnote{background:#f2f4f3;border:1px solid #d5ded9;color:#30444c;font-size:15px;font-weight:500;line-height:1.7;overflow-wrap:anywhere;border-radius:8px}
-.dialog-content .button{font-size:15px;font-weight:700;white-space:normal}
-@media(max-width:580px){.dialog-content h2{font-size:29px}.dialog-story-text,.dialog-checklist,.dialog-content .dialog-lead{font-size:16px;line-height:1.7}.dialog-footnote{font-size:14px}}
+/* Readable story dialogs — high contrast */
+#story-dialog{background:#fff;color:#161616;font-family:Arial,Helvetica,sans-serif;-webkit-font-smoothing:auto;-moz-osx-font-smoothing:auto;text-rendering:auto;filter:none;opacity:1;width:min(760px,calc(100vw - 28px))}
+#story-dialog::backdrop{background:rgba(12,33,39,.72);backdrop-filter:none}
+#story-dialog .dialog-content{padding:10px 32px 32px}
+#story-dialog h2{color:#102b36;font-family:Arial,Helvetica,sans-serif;font-size:clamp(28px,4vw,40px);font-weight:700;line-height:1.18;letter-spacing:-.02em}
+#story-dialog .eyebrow,#story-dialog .story-meta,#story-dialog .dialog-section-label{color:#684322;font-size:13px;font-weight:700;letter-spacing:.045em}
+#story-dialog .dialog-story-text,#story-dialog .dialog-checklist{color:#161616;font-size:18px;font-weight:600;line-height:1.6}
+#story-dialog .dialog-checklist li{margin-bottom:12px}
+#story-dialog .dialog-footnote{background:#f4f4f4;border:1px solid #c9c9c9;color:#242424;font-size:16px;font-weight:500;line-height:1.6;overflow-wrap:anywhere;border-radius:8px}
+#story-dialog .button{font-size:15px;font-weight:700;white-space:normal}
+@media(max-width:580px){#story-dialog .dialog-content{padding:8px 20px 24px}#story-dialog h2{font-size:28px}#story-dialog .dialog-story-text,#story-dialog .dialog-checklist{font-size:16px}#story-dialog .dialog-footnote{font-size:14px}}
+.site-dialog:not(#story-dialog){background:#fff;color:#152e38}
