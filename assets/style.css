@@ -22,3 +22,10 @@
 #story-dialog .button{font-size:15px;font-weight:700;white-space:normal}
 @media(max-width:580px){#story-dialog .dialog-content{padding:8px 20px 24px}#story-dialog h2{font-size:28px}#story-dialog .dialog-story-text,#story-dialog .dialog-checklist{font-size:16px}#story-dialog .dialog-footnote{font-size:14px}}
 .site-dialog:not(#story-dialog){background:#fff;color:#152e38}
+
+/* Checklist: maximum text contrast without resizing */
+#story-dialog .dialog-checklist,
+#story-dialog .dialog-checklist li{color:#000000!important;text-shadow:none!important;opacity:1!important;filter:none!important}
+#story-dialog .dialog-checklist li::marker{color:#000000!important}
+#story-dialog .dialog-story-text{color:#111111!important}
+#story-dialog .dialog-checklist ::selection{background:#dce7f7;color:#000000}
