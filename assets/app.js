@@ -20,11 +20,11 @@
     $('stories-empty').hidden = items.length > 0;
   }
   function renderNews() {
-    const news = content.news || [];
+    const news = (content.news || []).slice().sort((a,b)=>String(b.date).localeCompare(String(a.date))).slice(0,6);
     $('news-grid').innerHTML = news.length ? news.map(item => {
-      const url = safeHttpUrl(item.url);
-      return `<article class="news-card"><span class="news-card__meta">${esc(item.category)} · ${esc(dateRu(item.date))}</span><h3>${esc(item.title)}</h3><p>${esc(item.text)}</p>${url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(item.source || 'Читать источник')} ↗</a>` : ''}</article>`;
-    }).join('') : `<div class="empty-news"><span>НОВОСТНАЯ ЛЕНТА</span><h3>Готовим первые публикации</h3><p>Раздел создан для актуальных новостей и разбора судебной практики. До проверки материала редакцией мы не выдаём неподтверждённую информацию за новость.</p></div><div class="news-explainer"><b>!</b><p>Здесь появятся понятные объяснения: что произошло, кого затронет и какие действия нужны.</p></div>`;
+      const url = typeof item.path === 'string' && /^news\/[a-z0-9-]+\.html$/.test(item.path) ? item.path : null;
+      return `<article class="news-card"><span class="news-card__meta">${esc(item.category)} · ${esc(dateRu(item.date))}</span><h3>${url ? `<a href="${esc(url)}" style="font-size:inherit;color:inherit;font-weight:inherit">${esc(item.title)}</a>` : esc(item.title)}</h3><p>${esc(item.text)}</p>${url ? `<a href="${esc(url)}">Читать подробнее ↗</a>` : ''}</article>`;
+    }).join('') : '<p>Пока нет опубликованных новостей.</p>';
   }
   function renderLaws() {
     const laws = [...(content.laws || [])].sort((a,b) => String(b.date || '').localeCompare(String(a.date || '')));
