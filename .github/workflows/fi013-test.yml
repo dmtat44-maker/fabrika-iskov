@@ -84,11 +84,49 @@ jobs:
           const reply=(obj,status=200)=>Response.json(obj,{status});
           export default {async fetch(req){
            const path=new URL(req.url).pathname;
-           if(path==='/health')return reply({ok:true,mode:'pcc-media-v07',branch_ok:process.env.NEON_BRANCH_ID==='br-frosty-bar-bhvdo1yn'});
-           if(!['/test-send','/pcc-check','/pcc-qa','/photo-e2e'].includes(path)||req.method!=='POST')return reply({ok:false},404);
-           const a=Buffer.from(req.headers.get('authorization')||''),b=Buffer.from('Bearer '+(process.env.FI_TEST_AUTH||''));
-           if(!process.env.FI_TEST_AUTH||a.length!==b.length||!timingSafeEqual(a,b))return reply({ok:false},401);
+           if(path==='/health')return reply({ok:true,mode:'pcc-media-v08',branch_ok:process.env.NEON_BRANCH_ID==='br-frosty-bar-bhvdo1yn'});
+           if(!['/test-send','/pcc-check','/pcc-qa','/photo-e2e','/webhook-test','/manual-gate-test'].includes(path)||req.method!=='POST')return reply({ok:false},404);
+           const webhook=path==='/webhook-test';
+           const secret=webhook?process.env.FI_TEST_WEBHOOK_SECRET:process.env.FI_TEST_AUTH;
+           const a=Buffer.from(req.headers.get(webhook?'x-telegram-bot-api-secret-token':'authorization')||''),b=Buffer.from(webhook?(secret||''):'Bearer '+(secret||''));
+           if(!secret||a.length!==b.length||!timingSafeEqual(a,b))return reply({ok:false},401);
            if(process.env.NEON_BRANCH_ID!=='br-frosty-bar-bhvdo1yn'||!process.env.DATABASE_URL||!process.env.FI_TEST_TOKEN)return reply({ok:false,stage:'configuration'},503);
+           if(path==='/webhook-test'||path==='/manual-gate-test'){
+             try{
+               const raw=await req.text();
+               if(Buffer.byteLength(raw)>65536)return reply({ok:false,stage:'size'},413);
+               let u;try{u=JSON.parse(raw);}catch{return reply({ok:false,stage:'json'},400);}
+               if(path==='/manual-gate-test'){
+                 if(typeof u.slot!=='string'||!Number.isFinite(Date.parse(u.slot))||typeof u.caption!=='string')return reply({ok:false},400);
+                 const q=await pool.query('SELECT fi_publication.fi013_manual_gate($1::timestamptz,$2) AS result',[u.slot,u.caption]);
+                 return reply({ok:true,result:q.rows[0].result});
+               }
+               if(!u||!Number.isSafeInteger(u.update_id)||u.update_id<0)return reply({ok:false,stage:'update'},400);
+               const kinds=['channel_post','edited_channel_post','message'].filter(k=>u[k]!=null);
+               if(kinds.length!==1)return reply({ok:false,stage:'type'},400);
+               const kind=kinds[0],m=u[kind];
+               if(kind==='message'){
+                 if(m.chat?.type!=='private'||m.chat.id!==900000013||m.from?.id!==900000013||m.from.is_bot!==false)return reply({ok:false,stage:'actor'},403);
+                 if(typeof m.text!=='string')return reply({ok:false,stage:'command'},400);
+                 const parts=m.text.trim().split(/\s+/), cmd=parts[0];
+                 if(!['/hold','/resume','/reserve'].includes(cmd))return reply({ok:false,stage:'command'},400);
+                 if(cmd==='/reserve'?(parts.length!==3||!Number.isFinite(Date.parse(parts[1]))||!(/^[0-9a-f]{64}$/.test(parts[2]))):parts.length!==1)return reply({ok:false,stage:'command'},400);
+                 const q=await pool.query('SELECT fi_publication.fi013_manual_control($1,$2,$3,$4::timestamptz,$5) AS result',[cmd.slice(1),m.from.id,u.update_id,cmd==='/reserve'?parts[1]:null,cmd==='/reserve'?parts[2]:null]);
+                 const result=q.rows[0].result;
+                 return reply({ok:['held','resumed','reserved','duplicate'].includes(result),result},['held','resumed','reserved','duplicate'].includes(result)?200:409);
+               }
+               if(m.chat?.id!==chat||m.chat.type!=='channel')return reply({ok:false,stage:'channel'},403);
+               if(!Number.isSafeInteger(m.message_id)||m.message_id<=0||!Number.isSafeInteger(m.date)||m.date<=0)return reply({ok:false,stage:'message'},400);
+               const caption=m.caption??m.text??'';
+               if(typeof caption!=='string'||caption.length>4096)return reply({ok:false,stage:'caption'},400);
+               const media=Array.isArray(m.photo)?m.photo.map(p=>p.file_unique_id):[];
+               if(media.some(x=>typeof x!=='string'||x.length>256))return reply({ok:false,stage:'media'},400);
+               const hash=createHash('sha256').update(caption).digest('hex');
+               const q=await pool.query('SELECT fi_publication.fi013_manual_event($1,$2,$3,$4,to_timestamp($5),$6,$7::jsonb,$8) AS result',[u.update_id,chat,m.message_id,kind,m.date,hash,JSON.stringify(media),m.media_group_id??null]);
+               const result=q.rows[0].result;
+               return reply({ok:['recorded','duplicate'].includes(result),result},['recorded','duplicate'].includes(result)?200:409);
+             }catch{return reply({ok:false,stage:'webhook-storage'},503);}
+           }
            if(path==='/pcc-check'||path==='/pcc-qa'||path==='/photo-e2e'){
              try{
                // QA is authenticated, confined to this branch, and never invokes Telegram.
@@ -317,7 +355,9 @@ jobs:
           if b.get('id')!='br-frosty-bar-bhvdo1yn' or b.get('default') is not False or b.get('primary') is True:
               sys.exit('Branch guard failed')
           auth=secrets.token_urlsafe(32)
+          wh=secrets.token_urlsafe(32)
           print('::add-mask::'+auth)
+          print('::add-mask::'+wh)
           env=dict(os.environ, NEON_API_KEY=os.environ['NEON_KEY'])
           def cli(args):
               p=subprocess.run(['neonctl',*args],cwd='/tmp/fi013-build',env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=120)
@@ -326,7 +366,7 @@ jobs:
                   sys.exit('Neon CLI '+args[0]+' failed; exit='+str(p.returncode))
           cli(['link','--project-id','winter-bonus-54939231','--branch-id','br-frosty-bar-bhvdo1yn'])
           if not os.environ.get('GOOGLE_CREDENTIALS'): sys.exit('Missing PCC Google credential')
-          cli(['functions','deploy','fi013test','--src','index.mjs','--env','FI_TEST_TOKEN='+os.environ['BOT_TOKEN'],'--env','FI_TEST_AUTH='+auth,'--env','FI_PCC_GOOGLE_READONLY_JSON='+os.environ['GOOGLE_CREDENTIALS']])
+          cli(['functions','deploy','fi013test','--src','index.mjs','--env','FI_TEST_TOKEN='+os.environ['BOT_TOKEN'],'--env','FI_TEST_AUTH='+auth,'--env','FI_TEST_WEBHOOK_SECRET='+wh,'--env','FI_PCC_GOOGLE_READONLY_JSON='+os.environ['GOOGLE_CREDENTIALS']])
           print('Deployment requested for isolated fi013test via CLI')
           for _ in range(24):
               f=call(base+'/functions/fi013test',headers=h)
@@ -339,7 +379,7 @@ jobs:
           url=f.get('invocation_url','').rstrip('/')
           if url!='https://br-frosty-bar-bhvdo1yn-fi013test.compute.c-10.eu-central-1.aws.neon.tech':sys.exit('Invocation URL guard failed')
           health=call(url+'/health')
-          if health.get('mode')!='pcc-media-v07' or not health.get('ok') or not health.get('branch_ok'):sys.exit('Health guard failed')
+          if health.get('mode')!='pcc-media-v08' or not health.get('ok') or not health.get('branch_ok'):sys.exit('Health guard failed')
           print('PASS: isolated Neon health')
           ah={'Authorization':'Bearer '+auth,'Content-Type':'application/json'}
           result=call(url+'/pcc-check',{},ah,'POST')
@@ -393,4 +433,44 @@ jobs:
           second=call(url+'/photo-e2e',{},ah,'POST')
           if second.get('ok') is not True or second.get('duplicate_blocked') is not True or second.get('attempts')!=1 or second.get('message_id')!=first.get('message_id') or second.get('sent_at')!=first.get('sent_at') or second.get('receipt_saved') is not True:sys.exit('Photo duplicate protection failed')
           print('PHOTO_DUPLICATE_BLOCKED: '+json.dumps(second,ensure_ascii=True))
+          import hashlib,datetime
+          whh={'X-Telegram-Bot-Api-Secret-Token':wh,'Content-Type':'application/json'}
+          baseid=800000000000+int(time.time())*100
+          def dt(ts):return datetime.datetime.fromtimestamp(ts,datetime.timezone.utc).isoformat()
+          ts=int(time.time())
+          def command(i,txt,actor=900000013):return {'update_id':baseid+i,'message':{'chat':{'id':actor,'type':'private'},'from':{'id':actor,'is_bot':False},'text':txt}}
+          def event(i,msg,txt,kind='channel_post',channel=-1006038324434):return {'update_id':baseid+i,kind:{'chat':{'id':channel,'type':'channel'},'message_id':msg,'date':ts,'caption':txt,'photo':[{'file_unique_id':'qa-photo'}]}}
+          def check(label,body,expected,status=200,headers=None,path='/webhook-test'):
+              req=urllib.request.Request(url+path,data=json.dumps(body).encode(),headers=whh if headers is None else headers,method='POST')
+              try:
+                  with opener.open(req,timeout=60) as res: code=res.status;payload=json.load(res)
+              except urllib.error.HTTPError as e:code=e.code;payload=json.load(e)
+              if code!=status or (expected is not None and payload.get('result')!=expected):sys.exit('WEBHOOK_QA_FAIL: '+label+' '+str(code)+' '+str(payload.get('result')))
+              print('WEBHOOK_QA_PASS: '+label+' '+str(code)+' '+str(payload.get('result','')))
+          def gate(label,slot,caption,result):check(label,{'slot':slot,'caption':caption},result,headers=ah,path='/manual-gate-test')
+          caption='FI013 manual QA '+str(baseid)
+          digest=hashlib.sha256(caption.encode()).hexdigest()
+          future=dt(ts+3600)
+          check('missing-secret',command(1,'/hold'),None,401,headers={'Content-Type':'application/json'})
+          check('wrong-secret',command(2,'/hold'),None,401,headers={'Content-Type':'application/json','X-Telegram-Bot-Api-Secret-Token':'wrong'})
+          check('unauthorized-actor',command(3,'/hold',900000014),None,403)
+          check('foreign-channel',event(4,baseid+1,caption,channel=-1000000000001),None,403)
+          check('hold',command(5,'/hold'),'held')
+          gate('hold-blocks',future,caption,'held')
+          check('hold-repeat',command(5,'/hold'),'duplicate')
+          check('resume',command(6,'/resume'),'resumed')
+          gate('resume-clears',future,caption,'clear')
+          slot=dt(ts-2)
+          check('reserve',command(7,'/reserve '+slot+' '+digest),'reserved')
+          gate('reservation-blocks',slot,caption,'reserved')
+          check('reservation-repeat',command(8,'/reserve '+slot+' '+digest),'slot_taken',409)
+          e=event(9,baseid+9,caption)
+          check('channel-post',e,'recorded')
+          check('same-update',e,'duplicate')
+          check('update-id-conflict',event(9,baseid+9,caption+' conflict'),'conflict',409)
+          check('edited-channel-post',event(10,baseid+9,caption+' edited','edited_channel_post'),'recorded')
+          gate('edited-reservation-still-blocks',slot,caption,'reserved')
+          check('unreserved-post',event(11,baseid+11,caption+' extra'),'recorded')
+          gate('manual-event-blocks',dt(ts),caption+' extra','manual_event')
+          print('WEBHOOK_QA_OK: 19/19 HTTP checks; synthetic updates only; no setWebhook')
           PY
