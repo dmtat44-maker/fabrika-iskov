@@ -77,20 +77,43 @@ jobs:
           npm install --ignore-scripts --no-audit --no-fund pg@8.23.1 >/dev/null
           cat > index.mjs <<'JS'
           import pg from 'pg';
-          import {timingSafeEqual,createSign,createHash} from 'node:crypto';
+          import {timingSafeEqual,createSign,createHash,randomUUID} from 'node:crypto';
           const chat=-1006038324434;
           const pool=new pg.Pool({connectionString:process.env.DATABASE_URL,max:1});
           pool.on('error',()=>{});
           const reply=(obj,status=200)=>Response.json(obj,{status});
           export default {async fetch(req){
            const path=new URL(req.url).pathname;
-           if(path==='/health')return reply({ok:true,mode:'pcc-media-v09',branch_ok:process.env.NEON_BRANCH_ID==='br-frosty-bar-bhvdo1yn'});
-           if(!['/test-send','/pcc-check','/pcc-qa','/photo-e2e','/webhook-test','/manual-gate-test','/concurrency-qa'].includes(path)||req.method!=='POST')return reply({ok:false},404);
+           if(path==='/health')return reply({ok:true,mode:'pcc-media-v10',branch_ok:process.env.NEON_BRANCH_ID==='br-frosty-bar-bhvdo1yn'});
+           if(!['/test-send','/pcc-check','/pcc-qa','/photo-e2e','/webhook-test','/manual-gate-test','/concurrency-qa','/v10-qa','/v10-live-status'].includes(path)||req.method!=='POST')return reply({ok:false},404);
            const webhook=path==='/webhook-test';
            const secret=webhook?process.env.FI_TEST_WEBHOOK_SECRET:process.env.FI_TEST_AUTH;
            const a=Buffer.from(req.headers.get(webhook?'x-telegram-bot-api-secret-token':'authorization')||''),b=Buffer.from(webhook?(secret||''):'Bearer '+(secret||''));
            if(!secret||a.length!==b.length||!timingSafeEqual(a,b))return reply({ok:false},401);
            if(process.env.NEON_BRANCH_ID!=='br-frosty-bar-bhvdo1yn'||!process.env.DATABASE_URL||!process.env.FI_TEST_TOKEN)return reply({ok:false,stage:'configuration'},503);
+           if(path==='/v10-qa'){
+             const a=new pg.Client({connectionString:process.env.DATABASE_URL}),b=new pg.Client({connectionString:process.env.DATABASE_URL});
+             try{
+               await Promise.all([a.connect(),b.connect()]);
+               const id='V10-QA-'+randomUUID();
+               // Fresh committed fixture. A unique caption and a current slot.
+               await a.query("INSERT INTO fi_publication.fi013_v10_jobs(id,slot_at,caption) VALUES($1,now(),$1)",[id]);
+               const gate=await a.query("SELECT fi_publication.fi013_manual_gate(slot_at,caption) AS g FROM fi_publication.fi013_v10_jobs WHERE id=$1",[id]);
+               if(gate.rows[0].g!=='clear')return reply({ok:false,stage:'v10-preexisting-gate',reason:gate.rows[0].g},409);
+               const sql='SELECT fi_publication.fi013_v10_claim($1) AS won';
+               const results=await Promise.all([a.query(sql,[id]),b.query(sql,[id])]);
+               const wins=results.filter(r=>r.rows[0].won===true).length;
+               const saved=(await a.query('SELECT state,attempts FROM fi_publication.fi013_v10_jobs WHERE id=$1',[id])).rows[0];
+               const ok=wins===1&&saved.state==='sending'&&saved.attempts===1;
+               if(ok)await a.query("UPDATE fi_publication.fi013_v10_jobs SET state='qa_complete' WHERE id=$1 AND state='sending'",[id]);
+               return reply({ok,id,wins,attempts:saved.attempts,committed:true,no_telegram_send:true},ok?200:409);
+             }catch{return reply({ok:false,stage:'v10-qa'},503);}
+             finally{await Promise.allSettled([a.end(),b.end()]);}
+           }
+           if(path==='/v10-live-status'){
+             const q=await pool.query("SELECT event_type,count(*)::int AS n FROM fi_publication.telegram_channel_events WHERE chat_id=$1 AND update_id BETWEEN 0 AND 4294967295 AND received_at>now()-interval '30 minutes' GROUP BY event_type",[chat]);
+             return reply({ok:true,events:q.rows});
+           }
            if(path==='/concurrency-qa'){
              // Two independent sessions, rollback-only fixture. No Telegram call.
              const a=new pg.Client({connectionString:process.env.DATABASE_URL}),b=new pg.Client({connectionString:process.env.DATABASE_URL});
@@ -414,7 +437,7 @@ jobs:
           url=f.get('invocation_url','').rstrip('/')
           if url!='https://br-frosty-bar-bhvdo1yn-fi013test.compute.c-10.eu-central-1.aws.neon.tech':sys.exit('Invocation URL guard failed')
           health=call(url+'/health')
-          if health.get('mode')!='pcc-media-v09' or not health.get('ok') or not health.get('branch_ok'):sys.exit('Health guard failed')
+          if health.get('mode')!='pcc-media-v10' or not health.get('ok') or not health.get('branch_ok'):sys.exit('Health guard failed')
           print('PASS: isolated Neon health')
           ah={'Authorization':'Bearer '+auth,'Content-Type':'application/json'}
           result=call(url+'/pcc-check',{},ah,'POST')
@@ -468,6 +491,9 @@ jobs:
           second=call(url+'/photo-e2e',{},ah,'POST')
           if second.get('ok') is not True or second.get('duplicate_blocked') is not True or second.get('attempts')!=1 or second.get('message_id')!=first.get('message_id') or second.get('sent_at')!=first.get('sent_at') or second.get('receipt_saved') is not True:sys.exit('Photo duplicate protection failed')
           print('PHOTO_DUPLICATE_BLOCKED: '+json.dumps(second,ensure_ascii=True))
+          v10=call(url+'/v10-qa',{},ah,'POST')
+          if v10.get('ok') is not True or v10.get('wins')!=1 or v10.get('attempts')!=1 or v10.get('committed') is not True:sys.exit('V10_COMMITTED_QA_FAIL')
+          print('V10_COMMITTED_QA_OK: '+json.dumps(v10,ensure_ascii=True))
           import hashlib,datetime
           whh={'X-Telegram-Bot-Api-Secret-Token':wh,'Content-Type':'application/json'}
           baseid=800000000000+int(time.time())*100
@@ -511,4 +537,20 @@ jobs:
           cc=call(url+'/concurrency-qa',{},ah,'POST')
           if cc.get('ok') is not True or cc.get('first_claim')!=1 or cc.get('second_claim')!=0 or cc.get('lock_wait_observed') is not True or cc.get('receipt_preserved') is not True:sys.exit('CONCURRENCY_QA_FAIL')
           print('CONCURRENCY_QA_OK: '+json.dumps(cc,ensure_ascii=True))
+          def tgtest(method,payload):
+              req=urllib.request.Request('https://api.telegram.org/bot'+os.environ['BOT_TOKEN']+'/'+method,data=json.dumps(payload).encode(),headers={'Content-Type':'application/json'},method='POST')
+              try:
+                  with opener.open(req,timeout=20) as res: out=json.load(res)
+              except Exception:sys.exit('TEST_WEBHOOK_API_FAIL: '+method)
+              if out.get('ok') is not True:sys.exit('TEST_WEBHOOK_API_REJECTED: '+method)
+              return out['result']
+          bot=tgtest('getMe',{})
+          if bot.get('username','').lower()!='fabrika_iskov_testbot'.replace('_','') or bot.get('is_bot') is not True:sys.exit('TEST_WEBHOOK_BOT_GUARD')
+          info=tgtest('getWebhookInfo',{})
+          target=url.rstrip('/')+'/webhook-test'
+          if info.get('url') not in ('',target):sys.exit('TEST_WEBHOOK_EXISTING_OTHER_URL: no change')
+          if tgtest('setWebhook',{'url':target,'secret_token':wh,'allowed_updates':['channel_post','edited_channel_post','message'],'drop_pending_updates':False}) is not True:sys.exit('TEST_WEBHOOK_SET_FAILED')
+          confirmed=tgtest('getWebhookInfo',{})
+          if confirmed.get('url')!=target or not {'channel_post','edited_channel_post','message'}.issubset(set(confirmed.get('allowed_updates',[]))):sys.exit('TEST_WEBHOOK_VERIFY_FAILED')
+          print('TEST_WEBHOOK_REGISTERED: isolated bot; pending updates preserved')
           PY
