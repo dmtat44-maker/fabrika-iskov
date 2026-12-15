@@ -84,13 +84,21 @@ jobs:
           const reply=(obj,status=200)=>Response.json(obj,{status});
           export default {async fetch(req){
            const path=new URL(req.url).pathname;
-           if(path==='/health')return reply({ok:true,mode:'pcc-media-v05',branch_ok:process.env.NEON_BRANCH_ID==='br-frosty-bar-bhvdo1yn'});
-           if(!['/test-send','/pcc-check'].includes(path)||req.method!=='POST')return reply({ok:false},404);
+           if(path==='/health')return reply({ok:true,mode:'pcc-media-v06',branch_ok:process.env.NEON_BRANCH_ID==='br-frosty-bar-bhvdo1yn'});
+           if(!['/test-send','/pcc-check','/pcc-qa'].includes(path)||req.method!=='POST')return reply({ok:false},404);
            const a=Buffer.from(req.headers.get('authorization')||''),b=Buffer.from('Bearer '+(process.env.FI_TEST_AUTH||''));
            if(!process.env.FI_TEST_AUTH||a.length!==b.length||!timingSafeEqual(a,b))return reply({ok:false},401);
            if(process.env.NEON_BRANCH_ID!=='br-frosty-bar-bhvdo1yn'||!process.env.DATABASE_URL||!process.env.FI_TEST_TOKEN)return reply({ok:false,stage:'configuration'},503);
-           if(path==='/pcc-check'){
+           if(path==='/pcc-check'||path==='/pcc-qa'){
              try{
+               // QA is authenticated, confined to this branch, and never invokes Telegram.
+               let qa=null;
+               if(path==='/pcc-qa'){
+                 let body;
+                 try{body=await req.json();}catch{return reply({ok:false,stage:'qa-input'},400);}
+                 qa=body?.case;
+                 if(!['wrong-version','wrong-ref','duplicate-id','missing-file','wrong-size','wrong-hash','changed-bytes','invalid-png','truncated-bytes','missing-registry'].includes(qa))return reply({ok:false,stage:'qa-input'},400);
+               }
                const g=JSON.parse(process.env.FI_PCC_GOOGLE_READONLY_JSON||'');
                if(g.type!=='service_account'||g.client_email!=='fi-pcc-reader@fabrika-iskov.iam.gserviceaccount.com'||!g.private_key)throw Error('credential');
                const now=Math.floor(Date.now()/1000);
@@ -123,8 +131,22 @@ jobs:
                for(const row of rows.slice(1))if(row[0])counts.set(row[0],(counts.get(row[0])||0)+1);
                // Registry is independently populated from original bytes; never trust a hash from Drive alone.
           const registered=await pool.query('SELECT publication_id,version,cover_ref,drive_id,bytes,sha256_hex FROM fi_publication.fi013_media_registry ORDER BY publication_id,version');
-          const fixtures=registered.rows.filter(r=>rows.slice(1).some(a=>a[0]===r.publication_id&&a[2]===r.version)).map(r=>[r.publication_id,r.version,r.cover_ref,r.drive_id,r.bytes,r.sha256_hex]);
-          if(!fixtures.length||listed.nextPageToken)return reply({ok:false,stage:'media-registry-or-listing'},409);
+               let fixtures=registered.rows.filter(r=>rows.slice(1).some(a=>a[0]===r.publication_id&&a[2]===r.version)).map(r=>[r.publication_id,r.version,r.cover_ref,r.drive_id,r.bytes,r.sha256_hex]);
+               if(!fixtures.length||listed.nextPageToken)return reply({ok:false,stage:'media-registry-or-listing'},409);
+               let qaTarget=null;
+               if(qa){
+                 // Change only request-local copies. Never mutate PCC, Drive, registry, queue or saved bytes.
+                 const target=[...fixtures[0]];
+                 qaTarget=target[0];
+                 fixtures=[target];
+                 if(qa==='wrong-version')target[1]=target[1]+'99';
+                 if(qa==='wrong-ref')target[2]+=':qa-invalid';
+                 if(qa==='duplicate-id')rows.push([...rows.slice(1).find(r=>r[0]===qaTarget&&r[2]===target[1])]);
+                 if(qa==='missing-file')listed.files=listed.files.filter(x=>x.id!==target[3]);
+                 if(qa==='wrong-size')target[4]=Number(target[4])+1;
+                 if(qa==='wrong-hash')target[5]=(target[5][0]==='0'?'1':'0')+target[5].slice(1);
+                 if(qa==='missing-registry')fixtures=[];
+               }
           let media_verified=0;
                for(const [id,version,ref,driveId,size,expected] of fixtures){
                  const matches=rows.slice(1).filter(x=>x[0]===id);
@@ -136,15 +158,22 @@ jobs:
                  const reader=raw.body.getReader();
                  const chunks=[];let total=0;
                  while(true){const {done,value}=await reader.read();if(done)break;total+=value.byteLength;if(total>size){await reader.cancel();return reply({ok:false,stage:'media-size'},409);}chunks.push(Buffer.from(value));}
-                 const photo=Buffer.concat(chunks,total);
-                 if(total!==size||photo.subarray(0,8).toString('hex')!=='89504e470d0a1a0a'||createHash('sha256').update(photo).digest('hex')!==expected)return reply({ok:false,stage:'media-hash'},409);
+                 let photo=Buffer.concat(chunks,total);
+                 if(qa==='changed-bytes')photo[photo.length-1]^=1;
+                 if(qa==='invalid-png')photo[0]^=1;
+                 if(qa==='truncated-bytes')photo=photo.subarray(0,photo.length-1);
+                 if(total!==size||photo.length!==size)return reply({ok:false,stage:'media-size'},409);
+                 if(photo.subarray(0,8).toString('hex')!=='89504e470d0a1a0a')return reply({ok:false,stage:'media-signature'},409);
+                 if(createHash('sha256').update(photo).digest('hex')!==expected)return reply({ok:false,stage:'media-hash'},409);
+                 // Every negative media scenario must be rejected before persistence.
+                 if(qa)return reply({ok:false,stage:'qa-unexpected-pass'},500);
                  await pool.query('INSERT INTO fi_publication.fi013_cover_test(publication_id,version,cover_ref,sha256_hex,photo) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING',[id,version,ref,expected,photo]);
                  const saved=await pool.query("SELECT octet_length(photo) AS bytes,sha256_hex,encode(sha256(photo),'hex') AS actual FROM fi_publication.fi013_cover_test WHERE publication_id=$1 AND version=$2 AND cover_ref=$3",[id,version,ref]);
                  if(saved.rows.length!==1||saved.rows[0].bytes!==size||saved.rows[0].sha256_hex!==expected||saved.rows[0].actual!==expected)return reply({ok:false,stage:'media-storage'},409);
                  media_verified++;
                }
                let checked=0,eligible=0,blocked=0;
-               const reasons={};
+               const reasons={};let qaTargetErrors=null;
                for(const row of rows.slice(1)){
                  if(row[3]!=='Telegram')continue;
                  checked++;
@@ -154,9 +183,14 @@ jobs:
                  if(counts.get(a[0])!==1)errors.push('DUPLICATE_ID');
                  if(!a[6])errors.push('APPROVAL_DATE');
                  if(!fixtures.some(f=>f[0]===a[0]&&f[1]===a[2]&&f[2]===a[10]))errors.push('MEDIA_NOT_REGISTERED');
+                 if(qa&&a[0]===qaTarget)qaTargetErrors=[...errors];
                  if(errors.length){blocked++;for(const e of new Set(errors))reasons[e]=(reasons[e]||0)+1;}else eligible++;
                }
-               return reply({ok:true,mode:'PCC_DRY_RUN',checked,eligible_metadata:eligible,blocked,reasons,send_enabled:false,cover_bytes_verified:media_verified===fixtures.length,media_verified,drive_folder_ok:true,media_count,listing_truncated:!!listed.nextPageToken});
+               if(qa){
+                 if(qa!=='missing-registry'||!qaTargetErrors?.includes('MEDIA_NOT_REGISTERED'))return reply({ok:false,stage:'qa-unexpected-pass'},500);
+                 return reply({ok:false,stage:'media-not-registered',send_enabled:false},409);
+               }
+               return reply({ok:true,mode:'PCC_DRY_RUN',checked,eligible_metadata:eligible,blocked,reasons,send_enabled:false,cover_bytes_verified:media_verified>0&&media_verified===fixtures.length,media_verified,drive_folder_ok:true,media_count,listing_truncated:!!listed.nextPageToken});
              }catch{return reply({ok:false,stage:'pcc-validation'},503);}
            }
            let stage='identity';
@@ -253,7 +287,7 @@ jobs:
           url=f.get('invocation_url','').rstrip('/')
           if url!='https://br-frosty-bar-bhvdo1yn-fi013test.compute.c-10.eu-central-1.aws.neon.tech':sys.exit('Invocation URL guard failed')
           health=call(url+'/health')
-          if health.get('mode')!='pcc-media-v05' or not health.get('ok') or not health.get('branch_ok'):sys.exit('Health guard failed')
+          if health.get('mode')!='pcc-media-v06' or not health.get('ok') or not health.get('branch_ok'):sys.exit('Health guard failed')
           print('PASS: isolated Neon health')
           ah={'Authorization':'Bearer '+auth,'Content-Type':'application/json'}
           result=call(url+'/pcc-check',{},ah,'POST')
@@ -263,5 +297,42 @@ jobs:
           if result.get('media_verified',0)<1 or result.get('cover_bytes_verified') is not True: sys.exit('Original media verification failed')
           print('MEDIA_SHA256_OK: registered original files stored and verified in test database')
           print('PCC_NEON_OK: '+json.dumps(result,ensure_ascii=True))
+          # Invoke the deployed authenticated handler with request-local fault injections.
+          def expect_qa(case, expected_http, expected_stage, headers):
+              req=urllib.request.Request(url+'/pcc-qa',data=json.dumps({'case':case}).encode(),headers=headers,method='POST')
+              try:
+                  with opener.open(req,timeout=60) as res:
+                      status=res.status
+                      payload=json.load(res)
+              except urllib.error.HTTPError as e:
+                  status=e.code
+                  try: payload=json.load(e)
+                  except Exception: sys.exit('QA response not JSON: '+case)
+              except Exception:
+                  sys.exit('QA transport failure: '+case)
+              if status!=expected_http or payload.get('ok') is not False or (expected_stage is not None and payload.get('stage')!=expected_stage):
+                  sys.exit('QA failed: '+case+' HTTP '+str(status)+' stage '+str(payload.get('stage')))
+              print('RUNTIME_QA_PASS: '+case+' HTTP '+str(status)+' '+str(payload.get('stage','auth')))
+          cases=[
+              ('wrong-version','media-pcc-mismatch'),
+              ('wrong-ref','media-pcc-mismatch'),
+              ('duplicate-id','media-pcc-mismatch'),
+              ('missing-file','media-metadata'),
+              ('wrong-size','media-metadata'),
+              ('wrong-hash','media-hash'),
+              ('changed-bytes','media-hash'),
+              ('invalid-png','media-signature'),
+              ('truncated-bytes','media-size'),
+              ('missing-registry','media-not-registered'),
+          ]
+          for case,stage in cases:
+              expect_qa(case,409,stage,ah)
+          expect_qa('unsupported-case',400,'qa-input',ah)
+          expect_qa('wrong-hash',401,None,{'Content-Type':'application/json'})
+          # Recheck the real path after all injected faults.
+          final=call(url+'/pcc-check',{},ah,'POST')
+          if final.get('ok') is not True or final.get('send_enabled') is not False or final.get('cover_bytes_verified') is not True or final.get('media_verified')!=result.get('media_verified'):
+              sys.exit('Post-QA real-path check failed')
+          print('RUNTIME_QA_OK: 12/12 negative HTTP scenarios; post-QA control passed')
           print('READ_ONLY: no Telegram publication invoked')
           PY
