@@ -202,7 +202,7 @@ jobs:
                  if(existing.state==='sent'&&existing.attempts===1&&existing.message_id&&existing.telegram_file_id&&existing.sent_at)return receipt(existing,true);
                  if(!['staged','ready'].includes(existing.state)||existing.attempts!==0)return reply({ok:false,stage:'test-no-retry',state:existing.state},409);
                  await pool.query("UPDATE fi_publication.fi013_photo_e2e SET state='ready',observed_at=$2 WHERE publication_id=$1 AND state IN ('staged','ready') AND attempts=0",[id,observed]);
-                 const claim=await pool.query("UPDATE fi_publication.fi013_photo_e2e SET state='sending',attempts=1 WHERE publication_id=$1 AND channel_id=$2 AND state='ready' AND attempts=0 AND observed_at BETWEEN now()-interval '5 minutes' AND now() AND sha256_hex=$3 AND encode(sha256(photo),'hex')=$3 AND caption=$4 AND cover_ref=$5 AND drive_id=$6 AND version=$7 RETURNING photo",[id,chat,expected,caption,ref,driveId,version]);
+                 const claim=await pool.query("SELECT photo FROM fi_publication.fi013_photo_claim_guarded($1,$2,$3,$4,$5,$6,$7)",[id,chat,expected,caption,ref,driveId,version]);
                  if(claim.rowCount!==1){existing=await read();if(valid(existing)&&existing.state==='sent'&&existing.attempts===1&&existing.message_id&&existing.telegram_file_id&&existing.sent_at)return receipt(existing,true);return reply({ok:false,stage:'test-claim-blocked'},409);}
                  try{
                    const data=new FormData();data.append('chat_id',String(chat));data.append('caption',caption);data.append('photo',new Blob([claim.rows[0].photo],{type:'image/png'}),'fi013-qa.png');
