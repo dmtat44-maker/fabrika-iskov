@@ -24,19 +24,25 @@ jobs:
           BOT_TOKEN: ${{ secrets.FI_TEST_TELEGRAM_BOT_TOKEN }}
         run: |
           python3 - <<'PY'
-          import json, os, urllib.request, urllib.error, sys
+          import json, os, urllib.request, urllib.error, sys, time
           def fail(message):
               print(message)
               sys.exit(1)
           def request(url, data=None, headers=None):
-              try:
-                  req = urllib.request.Request(url, data=json.dumps(data).encode() if data is not None else None, headers=headers or {})
-                  with urllib.request.urlopen(req, timeout=20) as res:
-                      return json.load(res)
-              except urllib.error.HTTPError as e:
-                  fail("Remote HTTP status: " + str(e.code))
-              except Exception:
-                  fail("Remote request failed (details suppressed to protect credentials)")
+              # Only read-only preflight calls reach this helper.
+              label = url.rsplit('/',1)[-1] if url.startswith('https://api.telegram.org/bot') else 'Neon branch'
+              for attempt in range(1,4):
+                  try:
+                      req = urllib.request.Request(url, data=json.dumps(data).encode() if data is not None else None, headers=headers or {})
+                      with urllib.request.urlopen(req, timeout=20) as res:
+                          return json.load(res)
+                  except urllib.error.HTTPError as e:
+                      print('PREFLIGHT_HTTP: '+label+' status='+str(e.code)+' attempt='+str(attempt))
+                      if e.code not in (408,429,500,502,503,504): fail('Preflight rejected: '+label)
+                  except Exception as e:
+                      print('PREFLIGHT_TRANSPORT: '+label+' type='+type(e).__name__+' attempt='+str(attempt))
+                  if attempt<3: time.sleep(2**attempt)
+              fail('Preflight exhausted: '+label)
           key = os.environ.get("NEON_KEY", "")
           token = os.environ.get("BOT_TOKEN", "")
           if not key or not token:
