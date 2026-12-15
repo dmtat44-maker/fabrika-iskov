@@ -1,0 +1,64 @@
+name: FI-013 Test Deployment
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: fi013-test-preflight
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify test branch and Telegram permissions (read only)
+        shell: bash
+        env:
+          NEON_KEY: ${{ secrets.FI_NEON_API_KEY }}
+          BOT_TOKEN: ${{ secrets.FI_TEST_TELEGRAM_BOT_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error, sys
+          def fail(message):
+              print(message)
+              sys.exit(1)
+          def request(url, data=None, headers=None):
+              try:
+                  req = urllib.request.Request(url, data=json.dumps(data).encode() if data is not None else None, headers=headers or {})
+                  with urllib.request.urlopen(req, timeout=20) as res:
+                      return json.load(res)
+              except urllib.error.HTTPError as e:
+                  fail("Remote HTTP status: " + str(e.code))
+              except Exception:
+                  fail("Remote request failed (details suppressed to protect credentials)")
+          key = os.environ.get("NEON_KEY", "")
+          token = os.environ.get("BOT_TOKEN", "")
+          if not key or not token:
+              fail("Missing required GitHub Actions secret")
+          branch = "br-frosty-bar-bhvdo1yn"
+          project = "winter-bonus-54939231"
+          base = "https://console.neon.tech/api/v2/projects/" + project + "/branches/" + branch
+          r = request(base, headers={"Authorization": "Bearer " + key})
+          b = r.get("branch", {})
+          if b.get("id") != branch or b.get("default") is not False or b.get("primary") is True:
+              fail("Wrong Neon branch or branch status not confirmed")
+          print("PASS: Neon test branch")
+          def tg(method, body):
+              r = request("https://api.telegram.org/bot" + token + "/" + method, body, {"Content-Type": "application/json"})
+              if r.get("ok") is not True:
+                  fail("Telegram API rejected " + method)
+              return r["result"]
+          bot = tg("getMe", {})
+          if bot.get("username", "").lower() != "fabrika_iskov_testbot".replace("_", "") or not bot.get("is_bot"):
+              fail("Unexpected bot identity")
+          print("PASS: test bot identity")
+          chat = tg("getChat", {"chat_id": -1006038324434})
+          if chat.get("id") != -1006038324434 or chat.get("type") != "channel" or chat.get("username") or chat.get("active_usernames"):
+              fail("Wrong chat or channel is not private")
+          print("PASS: private test channel")
+          member = tg("getChatMember", {"chat_id": -1006038324434, "user_id": bot["id"]})
+          if member.get("status") != "administrator" or member.get("can_post_messages") is not True:
+              fail("Test bot lacks posting permission")
+          print("PASS: posting permissions")
+          print("PREFLIGHT_OK: no messages sent, no deployment changed")
+          PY
