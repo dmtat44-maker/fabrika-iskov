@@ -84,13 +84,48 @@ jobs:
           const reply=(obj,status=200)=>Response.json(obj,{status});
           export default {async fetch(req){
            const path=new URL(req.url).pathname;
-           if(path==='/health')return reply({ok:true,mode:'pcc-media-v08',branch_ok:process.env.NEON_BRANCH_ID==='br-frosty-bar-bhvdo1yn'});
-           if(!['/test-send','/pcc-check','/pcc-qa','/photo-e2e','/webhook-test','/manual-gate-test'].includes(path)||req.method!=='POST')return reply({ok:false},404);
+           if(path==='/health')return reply({ok:true,mode:'pcc-media-v09',branch_ok:process.env.NEON_BRANCH_ID==='br-frosty-bar-bhvdo1yn'});
+           if(!['/test-send','/pcc-check','/pcc-qa','/photo-e2e','/webhook-test','/manual-gate-test','/concurrency-qa'].includes(path)||req.method!=='POST')return reply({ok:false},404);
            const webhook=path==='/webhook-test';
            const secret=webhook?process.env.FI_TEST_WEBHOOK_SECRET:process.env.FI_TEST_AUTH;
            const a=Buffer.from(req.headers.get(webhook?'x-telegram-bot-api-secret-token':'authorization')||''),b=Buffer.from(webhook?(secret||''):'Bearer '+(secret||''));
            if(!secret||a.length!==b.length||!timingSafeEqual(a,b))return reply({ok:false},401);
            if(process.env.NEON_BRANCH_ID!=='br-frosty-bar-bhvdo1yn'||!process.env.DATABASE_URL||!process.env.FI_TEST_TOKEN)return reply({ok:false,stage:'configuration'},503);
+           if(path==='/concurrency-qa'){
+             // Two independent sessions, rollback-only fixture. No Telegram call.
+             const a=new pg.Client({connectionString:process.env.DATABASE_URL}),b=new pg.Client({connectionString:process.env.DATABASE_URL});
+             let pending=null;
+             try{
+               await Promise.all([a.connect(),b.connect()]);
+               await a.query('BEGIN');
+               await a.query("SET LOCAL statement_timeout='15s'");
+               await b.query("SET statement_timeout='15s'");
+               await a.query('SELECT pg_advisory_xact_lock($1::bigint)',[chat]);
+               const r=(await a.query("SELECT publication_id,channel_id,sha256_hex,caption,cover_ref,drive_id,version,state,attempts,message_id,sent_at,telegram_file_id FROM fi_publication.fi013_photo_e2e WHERE publication_id='TEST-FI-20261215-E2E-PHOTO-V01'")).rows[0];
+               if(!r||r.state!=='sent'||r.attempts!==1||String(r.message_id)!=='5')throw Error('fixture');
+               const args=[r.publication_id,chat,r.sha256_hex,r.caption,r.cover_ref,r.drive_id,r.version],sql='SELECT count(*)::int AS n FROM fi_publication.fi013_photo_claim_guarded($1,$2,$3,$4,$5,$6,$7)';
+               await a.query("UPDATE fi_publication.manual_reservations SET status='cancelled' WHERE channel=$1 AND reservation_id>=800000000000 AND reservation_id<1200000000000 AND status IN ('reserved','published','conflict') AND now()>=slot_at AND now()<slot_at+interval '10 minutes'",[String(chat)]);
+               await a.query("UPDATE fi_publication.fi013_photo_e2e SET state='ready',attempts=0,message_id=NULL,sent_at=NULL,telegram_file_id=NULL,observed_at=now() WHERE publication_id=$1",[r.publication_id]);
+               const first=(await a.query(sql,args)).rows[0].n;
+               // B must actually wait on the same lock, rather than merely finish later.
+               const pid=(await b.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+               let done=false;
+               pending=b.query(sql,args).then(q=>{done=true;return q.rows[0].n},e=>{done=true;throw e});
+               let blocked=false;
+               for(let i=0;i<40&&!done;i++){
+                 const wait=await a.query("SELECT wait_event_type FROM pg_stat_activity WHERE pid=$1",[pid]);
+                 if(wait.rows[0]?.wait_event_type==='Lock'){blocked=true;break;}
+                 await new Promise(resolve=>setTimeout(resolve,50));
+               }
+               await a.query('ROLLBACK');
+               const second=await pending;pending=null;
+               const saved=(await b.query("SELECT state,attempts,message_id,sent_at,telegram_file_id FROM fi_publication.fi013_photo_e2e WHERE publication_id=$1",[r.publication_id])).rows[0];
+               const preserved=saved.state==='sent'&&saved.attempts===1&&String(saved.message_id)==='5'&&String(saved.sent_at)===String(r.sent_at)&&saved.telegram_file_id===r.telegram_file_id;
+               const result={first_claim:first,second_claim:second,lock_wait_observed:blocked,receipt_preserved:preserved,rollback_fixture:true};
+               return reply({ok:first===1&&second===0&&blocked&&preserved,...result},first===1&&second===0&&blocked&&preserved?200:409);
+             }catch{return reply({ok:false,stage:'concurrency-qa'},503);}
+             finally{try{await a.query('ROLLBACK')}catch{};if(pending){try{await pending}catch{}};await Promise.allSettled([a.end(),b.end()]);}
+           }
            if(path==='/webhook-test'||path==='/manual-gate-test'){
              try{
                const raw=await req.text();
@@ -379,7 +414,7 @@ jobs:
           url=f.get('invocation_url','').rstrip('/')
           if url!='https://br-frosty-bar-bhvdo1yn-fi013test.compute.c-10.eu-central-1.aws.neon.tech':sys.exit('Invocation URL guard failed')
           health=call(url+'/health')
-          if health.get('mode')!='pcc-media-v08' or not health.get('ok') or not health.get('branch_ok'):sys.exit('Health guard failed')
+          if health.get('mode')!='pcc-media-v09' or not health.get('ok') or not health.get('branch_ok'):sys.exit('Health guard failed')
           print('PASS: isolated Neon health')
           ah={'Authorization':'Bearer '+auth,'Content-Type':'application/json'}
           result=call(url+'/pcc-check',{},ah,'POST')
@@ -473,4 +508,7 @@ jobs:
           check('unreserved-post',event(11,baseid+11,caption+' extra'),'recorded')
           gate('manual-event-blocks',dt(ts-601),caption+' extra','manual_event')
           print('WEBHOOK_QA_OK: 19/19 HTTP checks; synthetic updates only; no setWebhook')
+          cc=call(url+'/concurrency-qa',{},ah,'POST')
+          if cc.get('ok') is not True or cc.get('first_claim')!=1 or cc.get('second_claim')!=0 or cc.get('lock_wait_observed') is not True or cc.get('receipt_preserved') is not True:sys.exit('CONCURRENCY_QA_FAIL')
+          print('CONCURRENCY_QA_OK: '+json.dumps(cc,ensure_ascii=True))
           PY
