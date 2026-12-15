@@ -77,14 +77,14 @@ jobs:
           npm install --ignore-scripts --no-audit --no-fund pg@8.23.1 >/dev/null
           cat > index.mjs <<'JS'
           import pg from 'pg';
-          import {timingSafeEqual,createSign} from 'node:crypto';
+          import {timingSafeEqual,createSign,createHash} from 'node:crypto';
           const chat=-1006038324434;
           const pool=new pg.Pool({connectionString:process.env.DATABASE_URL,max:1});
           pool.on('error',()=>{});
           const reply=(obj,status=200)=>Response.json(obj,{status});
           export default {async fetch(req){
            const path=new URL(req.url).pathname;
-           if(path==='/health')return reply({ok:true,mode:'pcc-media-v03',branch_ok:process.env.NEON_BRANCH_ID==='br-frosty-bar-bhvdo1yn'});
+           if(path==='/health')return reply({ok:true,mode:'pcc-media-v04',branch_ok:process.env.NEON_BRANCH_ID==='br-frosty-bar-bhvdo1yn'});
            if(!['/test-send','/pcc-check'].includes(path)||req.method!=='POST')return reply({ok:false},404);
            const a=Buffer.from(req.headers.get('authorization')||''),b=Buffer.from('Bearer '+(process.env.FI_TEST_AUTH||''));
            if(!process.env.FI_TEST_AUTH||a.length!==b.length||!timingSafeEqual(a,b))return reply({ok:false},401);
@@ -121,6 +121,29 @@ jobs:
                if(!Array.isArray(rows)||JSON.stringify(rows[0])!==JSON.stringify(header))throw Error('schema');
                const counts=new Map();
                for(const row of rows.slice(1))if(row[0])counts.set(row[0],(counts.get(row[0])||0)+1);
+               // Fixed test fixtures: original Library hashes independently computed before transfer.
+               const fixtures=[
+                 ['TG-20261215-1200','V05','https://chatgpt.com/library?file_id=libfile_c1d80b13b6788191bbb7d8554bef8f0f&account_id=personal','1TNJZ5KgjrBrwvuf8M7-rpT6J694z4ymR',2336925,'04d86aa95fc9a4a744c523b9ec5ebc0cf8ae17a33924d85d11a0066c346b3ec3'],
+                 ['TG-20261215-1800','V01','https://chatgpt.com/library?file_id=libfile_fcecc8976b488191b3b946e39ce2f7d8&account_id=personal','1mdOt4ldvFUpZQEPwZCCoXN18bkUnfr8T',55586,'afb560d21093a9e78ac622bf9036ed8bc91c3f72f2839d72a72205c705695078']
+               ];
+               let media_verified=0;
+               for(const [id,version,ref,driveId,size,expected] of fixtures){
+                 const matches=rows.slice(1).filter(x=>x[0]===id);
+                 if(matches.length!==1||matches[0][2]!==version||matches[0][10]!==ref)return reply({ok:false,stage:'media-pcc-mismatch'},409);
+                 const entry=listed.files.find(x=>x.id===driveId);
+                 if(!entry||entry.mimeType!=='image/png'||Number(entry.size)!==size||size>10000000)return reply({ok:false,stage:'media-metadata'},409);
+                 const raw=await fetch('https://www.googleapis.com/drive/v3/files/'+driveId+'?alt=media',{headers:dh,redirect:'error',signal:AbortSignal.timeout(30000)});
+                 if(!raw.ok)return reply({ok:false,stage:'media-download',http_status:raw.status},502);
+                 const reader=raw.body.getReader();
+                 const chunks=[];let total=0;
+                 while(true){const {done,value}=await reader.read();if(done)break;total+=value.byteLength;if(total>size){await reader.cancel();return reply({ok:false,stage:'media-size'},409);}chunks.push(Buffer.from(value));}
+                 const photo=Buffer.concat(chunks,total);
+                 if(total!==size||photo.subarray(0,8).toString('hex')!=='89504e470d0a1a0a'||createHash('sha256').update(photo).digest('hex')!==expected)return reply({ok:false,stage:'media-hash'},409);
+                 await pool.query('INSERT INTO fi_publication.fi013_cover_test(publication_id,version,cover_ref,sha256_hex,photo) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING',[id,version,ref,expected,photo]);
+                 const saved=await pool.query("SELECT octet_length(photo) AS bytes,sha256_hex,encode(sha256(photo),'hex') AS actual FROM fi_publication.fi013_cover_test WHERE publication_id=$1 AND version=$2 AND cover_ref=$3",[id,version,ref]);
+                 if(saved.rows.length!==1||saved.rows[0].bytes!==size||saved.rows[0].sha256_hex!==expected||saved.rows[0].actual!==expected)return reply({ok:false,stage:'media-storage'},409);
+                 media_verified++;
+               }
                let checked=0,eligible=0,blocked=0;
                const reasons={};
                for(const row of rows.slice(1)){
@@ -133,7 +156,7 @@ jobs:
                  if(!a[6])errors.push('APPROVAL_DATE');
                  if(errors.length){blocked++;for(const e of new Set(errors))reasons[e]=(reasons[e]||0)+1;}else eligible++;
                }
-               return reply({ok:true,mode:'PCC_DRY_RUN',checked,eligible_metadata:eligible,blocked,reasons,send_enabled:false,cover_bytes_verified:false,drive_folder_ok:true,media_count,listing_truncated:!!listed.nextPageToken});
+               return reply({ok:true,mode:'PCC_DRY_RUN',checked,eligible_metadata:eligible,blocked,reasons,send_enabled:false,cover_bytes_verified:media_verified===fixtures.length,media_verified,drive_folder_ok:true,media_count,listing_truncated:!!listed.nextPageToken});
              }catch{return reply({ok:false,stage:'pcc-validation'},503);}
            }
            let stage='identity';
@@ -230,13 +253,15 @@ jobs:
           url=f.get('invocation_url','').rstrip('/')
           if url!='https://br-frosty-bar-bhvdo1yn-fi013test.compute.c-10.eu-central-1.aws.neon.tech':sys.exit('Invocation URL guard failed')
           health=call(url+'/health')
-          if health.get('mode')!='pcc-media-v03' or not health.get('ok') or not health.get('branch_ok'):sys.exit('Health guard failed')
+          if health.get('mode')!='pcc-media-v04' or not health.get('ok') or not health.get('branch_ok'):sys.exit('Health guard failed')
           print('PASS: isolated Neon health')
           ah={'Authorization':'Bearer '+auth,'Content-Type':'application/json'}
           result=call(url+'/pcc-check',{},ah,'POST')
           if result.get('mode')!='PCC_DRY_RUN' or result.get('ok') is not True or result.get('send_enabled') is not False or result.get('checked',0)<1 or result.get('checked')!=result.get('eligible_metadata',-1)+result.get('blocked',-1): sys.exit('PCC integration guard failed')
           if result.get('drive_folder_ok') is not True: sys.exit('Drive folder guard failed')
           print('DRIVE_MEDIA_OK: accessible folder; image count='+str(result.get('media_count')))
+          if result.get('media_verified')!=2 or result.get('cover_bytes_verified') is not True: sys.exit('Original media verification failed')
+          print('MEDIA_SHA256_OK: 2 original files stored and verified in test database')
           print('PCC_NEON_OK: '+json.dumps(result,ensure_ascii=True))
           print('READ_ONLY: no Telegram publication invoked')
           PY
