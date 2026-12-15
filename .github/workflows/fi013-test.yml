@@ -114,13 +114,15 @@ jobs:
                   if p.is_file() and not p.is_symlink() and '.bin' not in p.parts:
                       z.write(p,p.as_posix())
           PY
+      - name: Install Neon CLI
+        run: npm install -g neonctl@9.16.2 --no-audit --no-fund
       - name: Deploy test-only handler and check single delivery
         env:
           NEON_KEY: ${{ secrets.FI_NEON_API_KEY }}
           BOT_TOKEN: ${{ secrets.FI_TEST_TELEGRAM_BOT_TOKEN }}
         run: |
           python3 - <<'PY'
-          import os,json,urllib.request,urllib.error,base64,secrets,time,sys
+          import os,json,urllib.request,urllib.error,base64,secrets,time,sys,subprocess
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self,*args,**kwargs): return None
           opener=urllib.request.build_opener(NoRedirect())
@@ -140,9 +142,15 @@ jobs:
               sys.exit('Branch guard failed')
           auth=secrets.token_urlsafe(32)
           print('::add-mask::'+auth)
-          payload={'zip':base64.b64encode(open('/tmp/fi013-test.zip','rb').read()).decode(),'runtime':'nodejs24','environment':{'FI_TEST_TOKEN':os.environ['BOT_TOKEN'],'FI_TEST_AUTH':auth}}
-          result=call(base+'/functions/fi013test/deployments',payload,h,'POST')
-          print('Deployment requested for isolated fi013test')
+          env=dict(os.environ, NEON_API_KEY=os.environ['NEON_KEY'])
+          def cli(args):
+              p=subprocess.run(['neonctl',*args],cwd='/tmp/fi013-build',env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=120)
+              if p.returncode:
+                  # Never print raw CLI output: it may contain secret arguments.
+                  sys.exit('Neon CLI '+args[0]+' failed; exit='+str(p.returncode))
+          cli(['link','--project-id','winter-bonus-54939231','--branch-id','br-frosty-bar-bhvdo1yn'])
+          cli(['functions','deploy','fi013test','--src','index.mjs','--env','FI_TEST_TOKEN='+os.environ['BOT_TOKEN'],'--env','FI_TEST_AUTH='+auth])
+          print('Deployment requested for isolated fi013test via CLI')
           for _ in range(24):
               f=call(base+'/functions/fi013test',headers=h)
               f=f.get('function',f)
