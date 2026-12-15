@@ -115,7 +115,8 @@ jobs:
                }
                if(!u||!Number.isSafeInteger(u.update_id)||u.update_id<0)return reply({ok:false,stage:'update'},400);
                // Preserve the FI-013 webhook: only organizer-specific updates are intercepted.
-                         const isOrganizer=(typeof u.message?.text==='string'&&/^\/(tasks|organizer)(?:@[A-Za-z0-9_]+)?(?:\s|$)/.test(u.message.text))||(typeof u.callback_query?.data==='string'&&u.callback_query.data.startsWith('org:'));
+                         if(u.message?.chat?.type==='private'&&typeof u.message.text==='string'&&/^\/start(?:@[A-Za-z0-9_]+)?(?:\s|$)/.test(u.message.text))return reply({ok:true,result:'test-start-ack'});
+               const isOrganizer=(typeof u.message?.text==='string'&&/^\/(tasks|organizer)(?:@[A-Za-z0-9_]+)?(?:\s|$)/.test(u.message.text))||(typeof u.callback_query?.data==='string'&&u.callback_query.data.startsWith('org:'));
                          if(isOrganizer){
                            try{const org=await orgInstance();await org.handle(u,orgApi);return reply({ok:true,result:'organizer-handled'});}
                            catch{return reply({ok:false,stage:'organizer-update'},503);}
@@ -350,16 +351,23 @@ jobs:
           GOOGLE_CREDENTIALS: ${{ secrets.FI_PCC_GOOGLE_READONLY_JSON }}
         run: |
           python3 - <<'PY'
-          import os,json,urllib.request,urllib.error,secrets,time,sys,subprocess
+          import os,json,urllib.request,urllib.error,hmac,hashlib,time,sys,subprocess
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self,*a,**kw): return None
           opener=urllib.request.build_opener(NoRedirect())
-          def call(url,body=None,headers=None,method=None):
-              try:
-                  req=urllib.request.Request(url,data=json.dumps(body).encode() if body is not None else None,headers=headers or {},method=method)
-                  with opener.open(req,timeout=60) as res: return json.load(res)
-              except urllib.error.HTTPError as e: sys.exit('FI024 HTTP '+str(e.code)+'; no retry')
-              except Exception: sys.exit('FI024 transport failed; details suppressed')
+          def call(url,body=None,headers=None,method=None,safe=False,label='read'):
+              attempts=3 if safe or body is None else 1
+              for n in range(attempts):
+                  try:
+                      req=urllib.request.Request(url,data=json.dumps(body).encode() if body is not None else None,headers=headers or {},method=method)
+                      with opener.open(req,timeout=60) as res: return json.load(res)
+                  except urllib.error.HTTPError as e:
+                      print('FI024_HTTP '+label+' status='+str(e.code)+' attempt='+str(n+1),flush=True)
+                      if e.code not in (408,429,500,502,503,504): sys.exit('FI024_REJECTED '+label)
+                  except Exception as e:
+                      print('FI024_TRANSPORT '+label+' type='+type(e).__name__+' attempt='+str(n+1),flush=True)
+                  if n+1<attempts: time.sleep(2**(n+1))
+              sys.exit('FI024_EXHAUSTED '+label)
           project='winter-bonus-54939231'
           branch='br-frosty-bar-bhvdo1yn'
           base='https://console.neon.tech/api/v2/projects/'+project+'/branches/'+branch
@@ -367,13 +375,13 @@ jobs:
           b=call(base,headers=h).get('branch',{})
           if b.get('id')!=branch or b.get('default') is not False or b.get('primary') is True: sys.exit('BRANCH_GUARD')
           f=call(base+'/functions/fi013test',headers=h);f=f.get('function',f)
-          if (f.get('active_deployment') or {}).get('id')!=11: sys.exit('BASE_DEPLOYMENT_CHANGED; no deploy')
+          if (f.get('active_deployment') or {}).get('id')!=12 or 'FI_ORGANIZER_QA' not in ((f.get('active_deployment') or {}).get('environment') or []): sys.exit('BASE_DEPLOYMENT_CHANGED; no deploy')
           url=f.get('invocation_url','').rstrip('/')
           if url!='https://br-frosty-bar-bhvdo1yn-fi013test.compute.c-10.eu-central-1.aws.neon.tech': sys.exit('URL_GUARD')
           health=call(url+'/health')
           if health.get('mode')!='pcc-media-v09' or not health.get('branch_ok'): sys.exit('BASE_HEALTH_GUARD')
           def tg(method,body):
-              r=call('https://api.telegram.org/bot'+os.environ['BOT_TOKEN']+'/'+method,body,{'Content-Type':'application/json'})
+              r=call('https://api.telegram.org/bot'+os.environ['BOT_TOKEN']+'/'+method,body,{'Content-Type':'application/json'},safe=method in ('getMe','getWebhookInfo','setWebhook'),label=method)
               if r.get('ok') is not True: sys.exit('TG_REJECTED '+method)
               return r['result']
           bot=tg('getMe',{})
@@ -383,7 +391,7 @@ jobs:
           if info.get('url') not in ('',target): sys.exit('OTHER_WEBHOOK; no changes')
           allowed=set(info.get('allowed_updates') or [])|{'channel_post','edited_channel_post','message','callback_query'}
           print('PASS: test bot, branch, existing webhook and deployment guarded')
-          auth=secrets.token_urlsafe(32);wh=secrets.token_urlsafe(32)
+          auth=hmac.new(os.environ['BOT_TOKEN'].encode(),b'FI024-QA-auth-v1',hashlib.sha256).hexdigest();wh=hmac.new(os.environ['BOT_TOKEN'].encode(),b'FI024-QA-webhook-v1',hashlib.sha256).hexdigest()
           print('::add-mask::'+auth);print('::add-mask::'+wh)
           env=dict(os.environ,NEON_API_KEY=os.environ['NEON_KEY'])
           def cli(args):
@@ -395,9 +403,10 @@ jobs:
               f=call(base+'/functions/fi013test',headers=h);f=f.get('function',f)
               d=f.get('current_deployment') or {}
               if d.get('status')=='failed': sys.exit('DEPLOY_FAILED')
-              if d.get('status')=='completed' and d.get('id')!=11 and (f.get('active_deployment') or {}).get('id')==d.get('id'): break
+              if d.get('status')=='completed' and d.get('id')!=12 and (f.get('active_deployment') or {}).get('id')==d.get('id'): break
               time.sleep(5)
           else: sys.exit('DEPLOY_NOT_CONFIRMED')
+          print('PASS: new isolated deployment confirmed',flush=True)
           if tg('setWebhook',{'url':target,'secret_token':wh,'allowed_updates':sorted(allowed),'drop_pending_updates':False}) is not True: sys.exit('WEBHOOK_SET_FAILED')
           info=tg('getWebhookInfo',{})
           if info.get('url')!=target or not allowed.issubset(set(info.get('allowed_updates',[]))): sys.exit('WEBHOOK_VERIFY_FAILED')
@@ -406,10 +415,10 @@ jobs:
           if health.get('mode')!='pcc-media-v09' or not health.get('branch_ok'): sys.exit('HEALTH_REGRESSION')
           headers={'Authorization':'Bearer '+auth,'Content-Type':'application/json'}
           # Verify the existing read-only FI013 route remains available, no send.
-          prior=call(url+'/pcc-check',{},headers)
+          prior=call(url+'/pcc-check',{},headers,safe=True,label='FI013-pcc-check')
           if prior.get('ok') is not True or prior.get('mode')!='PCC_DRY_RUN' or prior.get('send_enabled') is not False: sys.exit('FI013_READ_REGRESSION')
           print('PASS: existing FI013 PCC dry-run route')
-          res=call(url+'/organizer-qa',{},headers)
+          res=call(url+'/organizer-qa',{},headers,label='organizer-qa')
           if res.get('ok') is not True or res.get('mode')!='ORGANIZER_QA_ONLY' or res.get('second',{}).get('sent')!=0: sys.exit('ORG_QA_FAIL')
           print('FI024_TELEGRAM_QA_OK: '+json.dumps({'first':res['first'],'second':res['second']},ensure_ascii=True))
           PY
