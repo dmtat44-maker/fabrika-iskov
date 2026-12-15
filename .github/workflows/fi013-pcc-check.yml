@@ -1,0 +1,94 @@
+name: FI-013 PCC Read-only Check
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: fi013-pcc-check
+  cancel-in-progress: false
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Install Google authentication library
+        run: python3 -m pip install --quiet 'google-auth[requests]>=2.40,<3'
+      - name: Validate PCC approvals without sending
+        env:
+          GOOGLE_CREDENTIALS: ${{ secrets.FI_PCC_GOOGLE_READONLY_JSON }}
+        run: |
+          python3 - <<'PY'
+          import os,json,datetime,re,collections,sys
+          from urllib.parse import urlsplit,parse_qs,quote
+          from zoneinfo import ZoneInfo
+          from google.oauth2.service_account import Credentials
+          from google.auth.transport.requests import AuthorizedSession
+          TZ=ZoneInfo('Europe/Moscow')
+          def check(row,now,counts):
+              a=(row+['']*18)[:18]
+              ident,_,ver,platform,slot,decision,decision_date,proof,receipt,caption,cover,legal,st,sc,sv,ss,mid,sent=a
+              if platform!='Telegram': return ['NOT_TELEGRAM']
+              issues=[]
+              if not isinstance(ident,str) or not re.fullmatch(r'TG-[0-9]{8}-(1200|1800)',ident): issues.append('ID')
+              if counts[ident]!=1: issues.append('DUPLICATE_ID')
+              if not isinstance(ver,str) or not re.fullmatch(r'V[0-9]{2,}',ver): issues.append('VERSION')
+              if decision!='Утверждено': issues.append('APPROVAL')
+              if not isinstance(proof,str) or not re.match(r'^OWNER_EXPLICIT(?::|$)',proof): issues.append('OWNER_PROOF')
+              if not decision_date: issues.append('APPROVAL_DATE')
+              if legal!='Допущено': issues.append('LEGAL')
+              if not isinstance(caption,str) or not 1<=len(caption)<=1000 or not caption.strip(): issues.append('TEXT')
+              if caption!=st: issues.append('TEXT_SNAPSHOT')
+              if cover!=sc: issues.append('COVER_SNAPSHOT')
+              if ver!=sv: issues.append('VERSION_SNAPSHOT')
+              if slot!=ss: issues.append('SLOT_SNAPSHOT')
+              try:
+                  u=urlsplit(cover)
+                  q=parse_qs(u.query)
+                  if u.scheme!='https' or u.netloc!='chatgpt.com' or u.path!='/library' or not re.fullmatch(r'libfile_[a-zA-Z0-9]+',q.get('file_id',[''])[0]): raise ValueError()
+              except Exception: issues.append('COVER_REF')
+              if any(x!='' and x is not None for x in (receipt,mid,sent)): issues.append('RECEIPT_EXISTS')
+              try:
+                  dt=datetime.datetime.strptime(slot,'%Y-%m-%d %H:%M МСК').replace(tzinfo=TZ)
+                  if ident!='TG-'+dt.strftime('%Y%m%d-%H%M'): issues.append('SLOT_ID')
+                  delta=(now-dt).total_seconds()
+                  if delta<0: issues.append('FUTURE')
+                  elif delta>600: issues.append('EXPIRED_TEST_WINDOW')
+              except Exception: issues.append('SLOT_FORMAT')
+              return issues
+          def qa():
+              now=datetime.datetime(2026,12,15,12,3,tzinfo=TZ)
+              s='2026-12-15 12:00 МСК'; k='https://chatgpt.com/library?file_id=libfile_synthetic'
+              a=['TG-20261215-1200','synthetic','V01','Telegram',s,'Утверждено','2026-12-15','OWNER_EXPLICIT: synthetic','','synthetic',k,'Допущено','synthetic',k,'V01',s,'','']
+              counts={a[0]:1}
+              assert not check(a,now,counts)
+              for i,v,code in [(5,'Ожидает согласования','APPROVAL'),(7,'OWNER_CONTENT_ONLY','OWNER_PROOF'),(11,'Требует проверки','LEGAL'),(9,'changed','TEXT_SNAPSHOT'),(10,'https://chatgpt.com/library?file_id=libfile_other','COVER_SNAPSHOT'),(2,'V02','VERSION_SNAPSHOT'),(4,'2026-12-15 18:00 МСК','SLOT_SNAPSHOT'),(8,'existing','RECEIPT_EXISTS'),(16,123,'RECEIPT_EXISTS'),(17,'existing','RECEIPT_EXISTS')]:
+                  b=a.copy();b[i]=v;assert code in check(b,now,counts)
+              assert 'DUPLICATE_ID' in check(a,now,{a[0]:2})
+              assert 'FUTURE' in check(a,now-datetime.timedelta(minutes=4),counts)
+              assert 'EXPIRED_TEST_WINDOW' in check(a,now+datetime.timedelta(minutes=8),counts)
+              print('PASS: 14 synthetic validation scenarios')
+          qa()
+          raw=os.environ.get('GOOGLE_CREDENTIALS','')
+          if not raw: sys.exit('BLOCKED: FI_PCC_GOOGLE_READONLY_JSON is missing')
+          try:
+              credentials=Credentials.from_service_account_info(json.loads(raw),scopes=['https://www.googleapis.com/auth/spreadsheets.readonly'])
+              session=AuthorizedSession(credentials)
+              endpoint='https://sheets.googleapis.com/v4/spreadsheets/17XQbYdECBSweXEZJRZMAAV08QyHEv10m77zx3CJOQOs/values/'+quote('APPROVALS!A1:R1000',safe='')
+              response=session.get(endpoint,params={'valueRenderOption':'FORMATTED_VALUE'},timeout=30,allow_redirects=False)
+              if response.status_code!=200: sys.exit('PCC HTTP '+str(response.status_code))
+              values=response.json()['values']
+          except Exception: sys.exit('PCC read failed; details suppressed')
+          expected=['ID','Материал','Версия','Площадка','Дата и время МСК','Решение','Дата решения','Подтверждение','Ссылка публикации','Полный текст','Устойчивая ссылка на обложку','Юридическая проверка','Согласованный текст (копия J)','Согласованная обложка (копия K)','Согласованная версия (копия C)','Согласованный слот (копия E)','Telegram message_id','Фактическое время отправки']
+          if not values or values[0]!=expected: sys.exit('PCC schema changed')
+          counts=collections.Counter(r[0] for r in values[1:] if r)
+          now=datetime.datetime.now(TZ); eligible=blocked=0
+          for i,row in enumerate(values[1:],2):
+              if len(row)<4 or row[3]!='Telegram': continue
+              issues=check(row,now,counts)
+              if issues: blocked+=1
+              else: eligible+=1
+              # Never log actual PCC content, proof, URLs or IDs in a public repo.
+              print('row '+str(i)+': '+(','.join(issues) if issues else 'ELIGIBLE_METADATA_ONLY'))
+          print('PCC_READ_OK: eligible_metadata='+str(eligible)+' blocked='+str(blocked))
+          print('READ_ONLY: no Telegram call; cover bytes not verified; no publication authorized')
+          PY
