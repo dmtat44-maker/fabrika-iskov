@@ -9,7 +9,7 @@ jobs:
   verify:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Verify test branch and Telegram permissions (read only)
         shell: bash
@@ -61,4 +61,106 @@ jobs:
               fail("Test bot lacks posting permission")
           print("PASS: posting permissions")
           print("PREFLIGHT_OK: no messages sent, no deployment changed")
+          PY
+
+      - name: Build isolated Neon test bundle
+        run: |
+          mkdir -p /tmp/fi013-build
+          cd /tmp/fi013-build
+          npm init -y >/dev/null
+          npm install --ignore-scripts --no-audit --no-fund pg@8.23.1 >/dev/null
+          cat > index.mjs <<'JS'
+          import pg from 'pg';
+          import {timingSafeEqual} from 'node:crypto';
+          const chat=-1006038324434;
+          const pool=new pg.Pool({connectionString:process.env.DATABASE_URL,max:1});
+          pool.on('error',()=>{});
+          const reply=(obj,status=200)=>Response.json(obj,{status});
+          export default {async fetch(req){
+           const path=new URL(req.url).pathname;
+           if(path==='/health')return reply({ok:true,mode:'isolated-test',branch_ok:process.env.NEON_BRANCH_ID==='br-frosty-bar-bhvdo1yn'});
+           if(path!=='/test-send'||req.method!=='POST')return reply({ok:false},404);
+           const a=Buffer.from(req.headers.get('authorization')||''),b=Buffer.from('Bearer '+(process.env.FI_TEST_AUTH||''));
+           if(!process.env.FI_TEST_AUTH||a.length!==b.length||!timingSafeEqual(a,b))return reply({ok:false},401);
+           if(process.env.NEON_BRANCH_ID!=='br-frosty-bar-bhvdo1yn'||!process.env.DATABASE_URL||!process.env.FI_TEST_TOKEN)return reply({ok:false,stage:'configuration'},503);
+           let stage='identity';
+           try{
+           const tg=async(method,body)=>{const r=await fetch('https://api.telegram.org/bot'+process.env.FI_TEST_TOKEN+'/'+method,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(15000),redirect:'error'});const j=await r.json();if(!r.ok||!j.ok)throw Error('telegram');return j.result};
+           const bot=await tg('getMe',{});
+           if(!bot.is_bot||bot.username.toLowerCase()!=='fabrika iskov testbot'.replaceAll(' ',''))return reply({ok:false,stage},409);
+           stage='channel';const c=await tg('getChat',{chat_id:chat});
+           if(c.id!==chat||c.type!=='channel'||c.username||c.active_usernames?.length)return reply({ok:false,stage},409);
+           const m=await tg('getChatMember',{chat_id:chat,user_id:bot.id});
+           if(m.status!=='administrator'||!m.can_post_messages)return reply({ok:false,stage:'permissions'},409);
+           stage='claim';
+           await pool.query("CREATE TABLE IF NOT EXISTS fi_publication.fi013_transport_test (id text PRIMARY KEY, state text NOT NULL, message_id bigint, created_at timestamptz NOT NULL DEFAULT now())");
+           const claim=await pool.query("INSERT INTO fi_publication.fi013_transport_test(id,state) VALUES ('FI013-FIRST-TEST','sending') ON CONFLICT DO NOTHING RETURNING id");
+           if(!claim.rowCount){const r=await pool.query("SELECT state,message_id FROM fi_publication.fi013_transport_test WHERE id='FI013-FIRST-TEST'");return reply({ok:r.rows[0]?.state==='sent',duplicate_blocked:true,...r.rows[0]},r.rows[0]?.state==='sent'?200:409)}
+           stage='send';
+           const msg=await tg('sendMessage',{chat_id:chat,text:'FI-013 — тестовая публикация. Проверка облачной отправки Neon. Не юридический материал.'});
+           if(msg.chat.id!==chat||!msg.message_id)throw Error('invalid receipt');
+           stage='receipt';
+           const saved=await pool.query("UPDATE fi_publication.fi013_transport_test SET state='sent',message_id=$1 WHERE id='FI013-FIRST-TEST' AND state='sending' RETURNING message_id",[msg.message_id]);
+           if(saved.rowCount!==1)throw Error('receipt');
+           return reply({ok:true,state:'sent',message_id:String(msg.message_id)});
+           }catch{return reply({ok:false,stage,retry_safe:false},503)}
+          }};
+          JS
+          node --check index.mjs
+          python3 - <<'PY'
+          import zipfile,pathlib
+          with zipfile.ZipFile('/tmp/fi013-test.zip','w',zipfile.ZIP_DEFLATED) as z:
+              for p in pathlib.Path('.').rglob('*'):
+                  if p.is_file() and not p.is_symlink() and '.bin' not in p.parts:
+                      z.write(p,p.as_posix())
+          PY
+      - name: Deploy test-only handler and check single delivery
+        env:
+          NEON_KEY: ${{ secrets.FI_NEON_API_KEY }}
+          BOT_TOKEN: ${{ secrets.FI_TEST_TELEGRAM_BOT_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,json,urllib.request,urllib.error,base64,secrets,time,sys
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def call(url, body=None, headers=None, method=None):
+              try:
+                  req=urllib.request.Request(url,data=json.dumps(body).encode() if body is not None else None,headers=headers or {},method=method)
+                  with opener.open(req,timeout=60) as res:
+                      return json.load(res)
+              except urllib.error.HTTPError as e:
+                  sys.exit("HTTP failure: "+str(e.code)+"; no automatic retry")
+              except Exception:
+                  sys.exit("Request failed; details suppressed; no automatic retry")
+          base='https://console.neon.tech/api/v2/projects/winter-bonus-54939231/branches/br-frosty-bar-bhvdo1yn'
+          h={'Authorization':'Bearer '+os.environ['NEON_KEY'],'Content-Type':'application/json'}
+          b=call(base,headers=h).get('branch',{})
+          if b.get('id')!='br-frosty-bar-bhvdo1yn' or b.get('default') is not False or b.get('primary') is True:
+              sys.exit('Branch guard failed')
+          auth=secrets.token_urlsafe(32)
+          print('::add-mask::'+auth)
+          payload={'zip':base64.b64encode(open('/tmp/fi013-test.zip','rb').read()).decode(),'runtime':'nodejs24','environment':{'FI_TEST_TOKEN':os.environ['BOT_TOKEN'],'FI_TEST_AUTH':auth}}
+          result=call(base+'/functions/fi013test/deployments',payload,h,'POST')
+          print('Deployment requested for isolated fi013test')
+          for _ in range(24):
+              f=call(base+'/functions/fi013test',headers=h)
+              f=f.get('function',f)
+              d=f.get('current_deployment') or {}
+              if d.get('status')=='failed': sys.exit('Test deployment failed')
+              if d.get('status')=='completed' and (f.get('active_deployment') or {}).get('id')==d.get('id'): break
+              time.sleep(5)
+          else: sys.exit('Deployment not confirmed')
+          url=f.get('invocation_url','').rstrip('/')
+          if url!='https://br-frosty-bar-bhvdo1yn-fi013test.compute.c-10.eu-central-1.aws.neon.tech':sys.exit('Invocation URL guard failed')
+          health=call(url+'/health')
+          if not health.get('ok') or not health.get('branch_ok'):sys.exit('Health guard failed')
+          print('PASS: isolated Neon health')
+          ah={'Authorization':'Bearer '+auth,'Content-Type':'application/json'}
+          first=call(url+'/test-send',{},ah,'POST')
+          if first.get('state')!='sent' or not first.get('message_id'):sys.exit('Receipt missing; do not retry')
+          print('PASS: receipt message_id='+str(first['message_id']))
+          second=call(url+'/test-send',{},ah,'POST')
+          if not second.get('duplicate_blocked') or str(second.get('message_id'))!=str(first['message_id']):sys.exit('Duplicate guard failed')
+          print('PASS: duplicate blocked')
           PY
