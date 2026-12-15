@@ -471,6 +471,6 @@ jobs:
           check('edited-channel-post',event(10,baseid+9,caption+' edited','edited_channel_post'),'recorded')
           gate('edited-reservation-still-blocks',slot,caption,'reserved')
           check('unreserved-post',event(11,baseid+11,caption+' extra'),'recorded')
-          gate('manual-event-blocks',dt(ts),caption+' extra','manual_event')
+          gate('manual-event-blocks',dt(ts-601),caption+' extra','manual_event')
           print('WEBHOOK_QA_OK: 19/19 HTTP checks; synthetic updates only; no setWebhook')
           PY
