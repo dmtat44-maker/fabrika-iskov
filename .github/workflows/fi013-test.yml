@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       approve_test:
-        description: 'Authorize read-only PCC integration test in Neon (no publication)'
+        description: 'Authorize isolated PCC QA and one sendPhoto to private test channel only'
         type: boolean
         required: true
         default: false
@@ -84,12 +84,12 @@ jobs:
           const reply=(obj,status=200)=>Response.json(obj,{status});
           export default {async fetch(req){
            const path=new URL(req.url).pathname;
-           if(path==='/health')return reply({ok:true,mode:'pcc-media-v06',branch_ok:process.env.NEON_BRANCH_ID==='br-frosty-bar-bhvdo1yn'});
-           if(!['/test-send','/pcc-check','/pcc-qa'].includes(path)||req.method!=='POST')return reply({ok:false},404);
+           if(path==='/health')return reply({ok:true,mode:'pcc-media-v07',branch_ok:process.env.NEON_BRANCH_ID==='br-frosty-bar-bhvdo1yn'});
+           if(!['/test-send','/pcc-check','/pcc-qa','/photo-e2e'].includes(path)||req.method!=='POST')return reply({ok:false},404);
            const a=Buffer.from(req.headers.get('authorization')||''),b=Buffer.from('Bearer '+(process.env.FI_TEST_AUTH||''));
            if(!process.env.FI_TEST_AUTH||a.length!==b.length||!timingSafeEqual(a,b))return reply({ok:false},401);
            if(process.env.NEON_BRANCH_ID!=='br-frosty-bar-bhvdo1yn'||!process.env.DATABASE_URL||!process.env.FI_TEST_TOKEN)return reply({ok:false,stage:'configuration'},503);
-           if(path==='/pcc-check'||path==='/pcc-qa'){
+           if(path==='/pcc-check'||path==='/pcc-qa'||path==='/photo-e2e'){
              try{
                // QA is authenticated, confined to this branch, and never invokes Telegram.
                let qa=null;
@@ -127,6 +127,58 @@ jobs:
                const rows=(await sr.json()).values;
                const header=['ID','Материал','Версия','Площадка','Дата и время МСК','Решение','Дата решения','Подтверждение','Ссылка публикации','Полный текст','Устойчивая ссылка на обложку','Юридическая проверка','Согласованный текст (копия J)','Согласованная обложка (копия K)','Согласованная версия (копия C)','Согласованный слот (копия E)','Telegram message_id','Фактическое время отправки'];
                if(!Array.isArray(rows)||JSON.stringify(rows[0])!==JSON.stringify(header))throw Error('schema');
+               if(path==='/photo-e2e'){
+                 const id='TEST-FI-20261215-E2E-PHOTO-V01', version='V01';
+                 const driveId='1KgNgnMivqVzGGCiqNtHnKok5NNQtH3Y2', size=55586;
+                 const expected='afb560d21093a9e78ac622bf9036ed8bc91c3f72f2839d72a72205c705695078';
+                 const ref='https://drive.google.com/file/d/'+driveId+'/view';
+                 const slot='2026-12-15 TEST МСК';
+                 const caption='FI-013 — ТЕХНИЧЕСКИЙ ТЕСТ sendPhoto V01. Только закрытый тестовый канал. Не юридическая публикация; не публиковать в @fabrikaiskov.';
+                 const matches=rows.slice(1).filter(r=>r[0]===id);
+                 const a=matches[0];
+                 if(matches.length!==1||a[2]!==version||a[3]!=='TEST'||a[4]!==slot||a[5]!=='TEST_ONLY'||!a[6]||!a[7]?.startsWith('TEST_ONLY:')||a[8]||a[9]!==caption||a[10]!==ref||a[11]!=='TEST_ONLY'||a[12]!==caption||a[13]!==ref||a[14]!==version||a[15]!==slot||a[16]||a[17])return reply({ok:false,stage:'test-pcc'},409);
+                 if(listed.nextPageToken||!listed.files.some(x=>x.id===driveId&&x.mimeType==='image/png'&&Number(x.size)===size))return reply({ok:false,stage:'test-media-metadata'},409);
+                 const raw=await fetch('https://www.googleapis.com/drive/v3/files/'+driveId+'?alt=media',{headers:dh,redirect:'error',signal:AbortSignal.timeout(30000)});
+                 if(!raw.ok)return reply({ok:false,stage:'test-media-download'},502);
+                 const reader=raw.body.getReader(), chunks=[];let total=0;
+                 while(true){const {done,value}=await reader.read();if(done)break;total+=value.byteLength;if(total>size){await reader.cancel();return reply({ok:false,stage:'test-media-size'},409);}chunks.push(Buffer.from(value));}
+                 const photo=Buffer.concat(chunks,total);
+                 if(photo.length!==size||photo.subarray(0,8).toString('hex')!=='89504e470d0a1a0a'||createHash('sha256').update(photo).digest('hex')!==expected)return reply({ok:false,stage:'test-media-hash'},409);
+                 const tg=async(method,body)=>{
+                   const form=body instanceof FormData;
+                   const r=await fetch('https://api.telegram.org/bot'+process.env.FI_TEST_TOKEN+'/'+method,{method:'POST',headers:form?{}:{'content-type':'application/json'},body:form?body:JSON.stringify(body),redirect:'error',signal:AbortSignal.timeout(20000)});
+                   const j=await r.json();if(!r.ok||!j.ok)throw Error('telegram');return j.result;
+                 };
+                 const bot=await tg('getMe',{});
+                 if(!bot.is_bot||bot.username.toLowerCase()!=='fabrika iskov testbot'.replaceAll(' ',''))return reply({ok:false,stage:'test-bot'},409);
+                 const c=await tg('getChat',{chat_id:chat});
+                 if(c.id!==chat||c.type!=='channel'||c.username||c.active_usernames?.length)return reply({ok:false,stage:'test-channel'},409);
+                 const m=await tg('getChatMember',{chat_id:chat,user_id:bot.id});
+                 if(m.status!=='administrator'||!m.can_post_messages)return reply({ok:false,stage:'test-permissions'},409);
+                 await pool.query("INSERT INTO fi_publication.fi013_photo_e2e(publication_id,version,channel_id,caption,cover_ref,drive_id,sha256_hex,photo,observed_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING",[id,version,chat,caption,ref,driveId,expected,photo,observed]);
+                 const read=async()=> (await pool.query("SELECT state,attempts,message_id,sent_at,telegram_file_id,version,channel_id,caption,cover_ref,drive_id,sha256_hex,octet_length(photo) AS bytes,encode(sha256(photo),'hex') AS actual FROM fi_publication.fi013_photo_e2e WHERE publication_id=$1",[id])).rows[0];
+                 const valid=r=>r&&r.version===version&&String(r.channel_id)===String(chat)&&r.caption===caption&&r.cover_ref===ref&&r.drive_id===driveId&&r.sha256_hex===expected&&r.actual===expected&&r.bytes===size;
+                 let existing=await read();
+                 if(!valid(existing))return reply({ok:false,stage:'test-storage-conflict'},409);
+                 const receipt=(r,duplicate)=>reply({ok:true,state:'sent',publication_id:id,message_id:String(r.message_id),sent_at:r.sent_at,attempts:r.attempts,duplicate_blocked:duplicate,photo_verified:true,receipt_saved:true});
+                 if(existing.state==='sent'&&existing.attempts===1&&existing.message_id&&existing.telegram_file_id&&existing.sent_at)return receipt(existing,true);
+                 if(!['staged','ready'].includes(existing.state)||existing.attempts!==0)return reply({ok:false,stage:'test-no-retry',state:existing.state},409);
+                 await pool.query("UPDATE fi_publication.fi013_photo_e2e SET state='ready',observed_at=$2 WHERE publication_id=$1 AND state IN ('staged','ready') AND attempts=0",[id,observed]);
+                 const claim=await pool.query("UPDATE fi_publication.fi013_photo_e2e SET state='sending',attempts=1 WHERE publication_id=$1 AND channel_id=$2 AND state='ready' AND attempts=0 AND observed_at BETWEEN now()-interval '5 minutes' AND now() AND sha256_hex=$3 AND encode(sha256(photo),'hex')=$3 AND caption=$4 AND cover_ref=$5 AND drive_id=$6 AND version=$7 RETURNING photo",[id,chat,expected,caption,ref,driveId,version]);
+                 if(claim.rowCount!==1){existing=await read();if(valid(existing)&&existing.state==='sent'&&existing.attempts===1&&existing.message_id&&existing.telegram_file_id&&existing.sent_at)return receipt(existing,true);return reply({ok:false,stage:'test-claim-blocked'},409);}
+                 try{
+                   const data=new FormData();data.append('chat_id',String(chat));data.append('caption',caption);data.append('photo',new Blob([claim.rows[0].photo],{type:'image/png'}),'fi013-qa.png');
+                   const msg=await tg('sendPhoto',data);
+                   if(msg.chat?.id!==chat||!Number.isSafeInteger(msg.message_id)||msg.message_id<=0||msg.caption!==caption||!Array.isArray(msg.photo)||!msg.photo.length||!msg.photo.at(-1)?.file_id||!Number.isSafeInteger(msg.date)||msg.date<=0)throw Error('receipt');
+                   const saved=await pool.query("UPDATE fi_publication.fi013_photo_e2e SET state='sent',message_id=$2,sent_at=to_timestamp($3),telegram_file_id=$4 WHERE publication_id=$1 AND state='sending' AND attempts=1",[id,msg.message_id,msg.date,msg.photo.at(-1).file_id]);
+                   if(saved.rowCount!==1)throw Error('receipt-storage');
+                   existing=await read();if(!valid(existing)||existing.state!=='sent'||String(existing.message_id)!==String(msg.message_id)||existing.attempts!==1||!existing.telegram_file_id||!existing.sent_at)throw Error('receipt-readback');
+                   return receipt(existing,false);
+                 }catch{
+                   try{await pool.query("UPDATE fi_publication.fi013_photo_e2e SET state='uncertain' WHERE publication_id=$1 AND state='sending'",[id]);}catch{}
+                   return reply({ok:false,stage:'test-send-or-receipt',retry_safe:false},503);
+                 }
+               }
                const counts=new Map();
                for(const row of rows.slice(1))if(row[0])counts.set(row[0],(counts.get(row[0])||0)+1);
                // Registry is independently populated from original bytes; never trust a hash from Drive alone.
@@ -287,7 +339,7 @@ jobs:
           url=f.get('invocation_url','').rstrip('/')
           if url!='https://br-frosty-bar-bhvdo1yn-fi013test.compute.c-10.eu-central-1.aws.neon.tech':sys.exit('Invocation URL guard failed')
           health=call(url+'/health')
-          if health.get('mode')!='pcc-media-v06' or not health.get('ok') or not health.get('branch_ok'):sys.exit('Health guard failed')
+          if health.get('mode')!='pcc-media-v07' or not health.get('ok') or not health.get('branch_ok'):sys.exit('Health guard failed')
           print('PASS: isolated Neon health')
           ah={'Authorization':'Bearer '+auth,'Content-Type':'application/json'}
           result=call(url+'/pcc-check',{},ah,'POST')
@@ -334,5 +386,11 @@ jobs:
           if final.get('ok') is not True or final.get('send_enabled') is not False or final.get('cover_bytes_verified') is not True or final.get('media_verified')!=result.get('media_verified'):
               sys.exit('Post-QA real-path check failed')
           print('RUNTIME_QA_OK: 12/12 negative HTTP scenarios; post-QA control passed')
-          print('READ_ONLY: no Telegram publication invoked')
+          print('READ_ONLY: no Telegram publication invoked during preflight QA')
+          first=call(url+'/photo-e2e',{},ah,'POST')
+          if first.get('ok') is not True or first.get('state')!='sent' or first.get('attempts')!=1 or first.get('photo_verified') is not True or first.get('receipt_saved') is not True or not first.get('message_id') or not first.get('sent_at'):sys.exit('Photo E2E receipt failed')
+          print('PHOTO_E2E_OK: '+json.dumps(first,ensure_ascii=True))
+          second=call(url+'/photo-e2e',{},ah,'POST')
+          if second.get('ok') is not True or second.get('duplicate_blocked') is not True or second.get('attempts')!=1 or second.get('message_id')!=first.get('message_id') or second.get('sent_at')!=first.get('sent_at') or second.get('receipt_saved') is not True:sys.exit('Photo duplicate protection failed')
+          print('PHOTO_DUPLICATE_BLOCKED: '+json.dumps(second,ensure_ascii=True))
           PY
