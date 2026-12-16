@@ -28,4 +28,22 @@ const server=http.createServer(async(req,res)=>{
  return reply(res,200,result.rows[0]);
  }catch{return reply(res,503,{error:'service_unavailable'})}
 });
-server.requestTimeout=10000;server.listen(Number(process.env.PORT)||10000,'0.0.0.0');
+server.requestTimeout=10000;
+server.listen(Number(process.env.PORT)||10000,'0.0.0.0',async()=>{
+ if(process.env.FI019_RUN_STARTUP_QA!=='1')return;
+ try{
+ const base='http://127.0.0.1:'+server.address().port;
+ const before=await pool.query("SELECT coalesce((SELECT hits FROM fi_legal_factory.demand WHERE topic_code='contractor_advance'),0)::int AS hits");
+ const call=(body,token=auth)=>fetch(base+'/api/test/register',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+token},body:JSON.stringify(body)});
+ const denied=await call({code:'contractor_advance'},'invalid');if(denied.status!==401)throw Error('auth');
+ const invalid=await call({code:'not_allowed'});if(invalid.status!==400)throw Error('validation');
+ const raw=await call({code:'contractor_advance',query:'synthetic'});if(raw.status!==400)throw Error('raw');
+ const responses=await Promise.all(Array.from({length:6},()=>call({code:'contractor_advance'})));
+ if(responses.some(r=>r.status!==200))throw Error('http');
+ const receipts=await Promise.all(responses.map(r=>r.json()));
+ const after=await pool.query("SELECT (SELECT hits FROM fi_legal_factory.demand WHERE topic_code='contractor_advance')::int AS hits,(SELECT count(*) FROM fi_legal_factory.jobs WHERE topic_code='contractor_advance')::int AS jobs");
+ if(after.rows[0].hits-before.rows[0].hits!==6||after.rows[0].jobs!==1||new Set(receipts.map(r=>r.hits)).size!==6)throw Error('concurrency');
+ console.log('FI019_STARTUP_QA PASS auth=401 invalid=400 raw=400 parallel=6 delta=6 jobs=1');
+ }catch(e){console.error('FI019_STARTUP_QA FAIL '+(e.message||'unknown').replace(/[^a-zA-Z0-9_ -]/g,'').slice(0,40));}
+});
+
