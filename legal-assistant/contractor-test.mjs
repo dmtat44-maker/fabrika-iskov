@@ -1,0 +1,18 @@
+import assert from 'node:assert/strict';import {refund,penalty,interest,deadline,losses} from './contractor-calculation.mjs';
+const x={mode:'consumer_delay',advance:6000000,returned:1000000,price:10000000,acceptance:'none',qualified:true,deliveryConfirmed:true,specialContract:false,disputed:false,customerFault:false,forceMajeure:false,expenses:1500000};
+assert.deepEqual(refund(x),{status:'draft',principal:5000000});
+assert.equal(refund({...x,acceptance:'partial'}).status,'review');
+assert.equal(refund({...x,customerFault:true}).status,'review');
+assert.equal(refund({...x,disputed:true}).status,'review');
+assert.equal(refund({...x,mode:'consumer_voluntary',deductionsVerified:true,workValue:0,losses:0}).principal,3500000);
+assert.equal(refund({...x,mode:'general_voluntary',deductionsVerified:true,workValue:2000000,expenses:0,losses:1000000}).principal,2000000);
+assert.equal(refund({...x,mode:'general_voluntary',deductionsVerified:true,workValue:2000000,expenses:0,losses:9000000}).status,'review');
+assert.equal(penalty({price:10000000,units:4,eligible:true,cap:10000000,periodsOverlap:false}).amount,1200000);
+assert.equal(penalty({price:10000000,units:100,eligible:true,cap:10000000,periodsOverlap:false}).amount,10000000);
+assert.equal(interest({segments:[{principal:5000000,days:10,rateBps:1600,yearDays:365}],eligible:true,sameBreachPenalty:false}).amount,21918);
+assert.equal(interest({segments:[],eligible:true,sameBreachPenalty:true}).status,'review');
+assert.equal(deadline({mode:'consumer_delay',received:'2026-12-07',rule:'article31',days:10,calendar:{'2026-12-17':true},verified:true}).due,'2026-12-17');
+assert.equal(deadline({mode:'consumer_delay',received:'2026-12-06',rule:'article31',days:10,calendar:{'2026-12-16':false,'2026-12-17':true},verified:true}).due,'2026-12-17');
+assert.equal(deadline({mode:'general_voluntary',received:'2026-12-07',rule:'article31',days:10,calendar:{},verified:true}).status,'review');
+assert.equal(losses({items:[{amount:1000,documented:true,causal:true}],verified:true,overlap:false}).amount,1000);
+console.log('PASS CA V02: 15 synthetic assertions');
