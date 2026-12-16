@@ -1,0 +1,13 @@
+import assert from 'node:assert/strict';
+import {processNext} from './generation-worker.mjs';
+let calls=[];
+const db={query:async(sql,args)=>{calls.push({sql,args});return calls.length===1?{rows:[{topic_code:'contractor_advance',claim_id:'test-claim',title:'Test'}]}:{rows:[{version:1}]}}};
+const r=await processNext(db,async()=>({body:{status:'draft',text:'synthetic test'},sources:['source-test']}));
+assert.deepEqual(r,{status:'review',topic:'contractor_advance',version:1});
+assert.equal(calls[1].args[0],'contractor_advance');
+assert.equal(calls[1].args[1],'test-claim');
+assert.equal(JSON.parse(calls[1].args[2]).status,'draft');
+assert.deepEqual(await processNext({query:async()=>({rows:[]})},()=>{throw Error('must not build')}),{status:'empty'});
+calls=[];await assert.rejects(processNext(db,async()=>({body:{status:'approved'},sources:['source-test']})));
+assert.equal(calls.length,1);
+console.log('PASS generation worker: claim, draft save, empty queue, reject approved payload');
