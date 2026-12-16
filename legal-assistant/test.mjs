@@ -1,0 +1,13 @@
+import assert from 'node:assert/strict';import {search,register,canRelease,normalize} from './core.mjs';import {catalog} from './catalog.mjs';
+assert.equal(catalog.length,10);assert.equal(new Set(catalog.map(p=>p.id)).size,10);
+assert.equal(search('затопили соседи')[0].id,'PRODUCT-001');
+assert.equal(search('подрядчик сорвал сроки')[0].id,'PRODUCT-009');
+assert.equal(search('чужой кредит')[0].id,'PRODUCT-006');
+assert.equal(search('судебный приказ')[0].id,'PRODUCT-005');
+assert.equal(search('неизвестноxyz').length,0);
+assert.equal(search('','Строительство').length,3);
+assert.equal(normalize('  ЁЖ! '),'еж');
+let r=register([],'Строительство','Нарушение сроков','2026-12-16');r=register(r,'Строительство','Нарушение сроков','2026-12-17');assert.equal(r.length,1);assert.equal(r[0].count,2);assert.equal(r[0].lastSeen,'2026-12-17');
+assert.throws(()=>register([],'Иван Иванов','Другое'));assert.throws(()=>register([],'Другое','телефон 123'));
+assert.ok(catalog.every(p=>!canRelease(p)));assert.equal(canRelease({status:'approved'}),false);assert.equal(canRelease({status:'approved',version:'V01',approvalRef:'SAFE-1',assetRef:'file',reviewDate:'2026-12-16'}),true);
+console.log('PASS: 17 assertions');
