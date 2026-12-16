@@ -1,0 +1,20 @@
+name: FI-019 isolated catalog QA
+on:
+  push:
+    branches: [fi019-legal-assistant-v01]
+    paths: ['legal-assistant/**', '.github/workflows/fi019-qa.yml']
+permissions:
+  contents: read
+jobs:
+  qa:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node legal-assistant/test.mjs
+      - run: npm install --no-save --package-lock=false playwright@1.58.2
+      - run: npx playwright install --with-deps chromium
+      - run: node legal-assistant/browser-test.mjs
