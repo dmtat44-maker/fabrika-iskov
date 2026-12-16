@@ -5,7 +5,7 @@ import {readFile} from 'node:fs/promises';
 const server=createServer(async(req,res)=>{
  const path=new URL(req.url,'http://localhost').pathname;
  const name=path==='/'?'index.html':path.slice(1);
- if(!['index.html','catalog.mjs','core.mjs'].includes(name)){res.writeHead(404);res.end();return}
+ if(!['index.html','catalog.mjs','core.mjs','classifier.mjs'].includes(name)){res.writeHead(404);res.end();return}
  try{const data=await readFile(new URL(name,import.meta.url));res.writeHead(200,{'Content-Type':name.endsWith('.mjs')?'text/javascript; charset=utf-8':'text/html; charset=utf-8'});res.end(data)}catch{res.writeHead(500);res.end()}
 });
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
@@ -18,6 +18,11 @@ try{
  await page.waitForFunction(()=>document.querySelectorAll('.item').length===10);
  await page.locator('#q').fill('затопили соседи');
  assert.match(await page.locator('.item').first().innerText(),/PRODUCT-001/);
+ assert.match(await page.locator('#classification').innerText(),/Залив квартиры/);
+ await page.locator('#q').fill('Строитель взял деньги и пропал');
+ assert.equal(await page.locator('#candidate').inputValue(),'contractor_advance');
+ await page.locator('#q').fill('Затопили соседи, задерживают зарплату');
+ assert.equal(await page.locator('#candidate option').count(),2);
  await page.locator('#q').fill('');await page.locator('#cat').selectOption('Строительство');
  assert.equal(await page.locator('.item').count(),3);
  await page.locator('#cat').selectOption('');await page.locator('#q').fill('неизвестноxyz');
