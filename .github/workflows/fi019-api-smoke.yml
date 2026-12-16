@@ -1,0 +1,23 @@
+name: FI-019 deployed API smoke
+on:
+  push:
+    branches: [fi019-legal-assistant-v01]
+    paths: ['.github/workflows/fi019-api-smoke.yml']
+permissions: {}
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify live public page and closed API
+        run: |
+          set -eu
+          base=https://fi019-legal-assistant-demo.onrender.com
+          curl --retry 2 --max-time 90 -fsS "$base/" -o /tmp/page
+          grep -q 'DEV V0.1' /tmp/page
+          curl --max-time 20 -fsS "$base/classifier.mjs" -o /tmp/classifier
+          grep -q 'confirmedCode' /tmp/classifier
+          code=$(curl --max-time 20 -sS -o /tmp/response -w '%{http_code}' -X POST "$base/api/test/register" -H 'Content-Type: application/json' --data '{"code":"contractor_advance"}')
+          test "$code" = 401
+          grep -q unauthorized /tmp/response
+          echo 'PASS public page, classifier asset, unauthenticated write denied'
