@@ -1,0 +1,20 @@
+name: FI-019 CA V05 QA
+on:
+  push:
+    branches: [fi019-legal-assistant-v01]
+    paths: ['legal-assistant/contractor-*-v05.mjs','.github/workflows/fi019-contractor-v05.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node legal-assistant/contractor-test-v05.mjs
+      - run: node legal-assistant/contractor-neon-replay-v04.mjs
+      - run: node legal-assistant/contractor-test-v04.mjs
+      - run: node legal-assistant/contractor-test-v03.mjs
+      - run: node legal-assistant/contractor-test.mjs
