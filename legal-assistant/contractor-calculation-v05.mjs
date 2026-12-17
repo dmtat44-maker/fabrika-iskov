@@ -41,7 +41,7 @@ const holdings=guard(x=>{
  if(x.mode!=='consumer_delay'&&hs.some(h=>h.amount>0))return review('deduction_or_setoff_manual');
  return {status:'draft',holdings:hs};
 });
-export const calculate=guard(x=>{
+const calculateInternal=(x,trustedRates)=>{
  if(!obj(x)||!obj(x.facts)||!obj(x.journal)||!keys.includes(x.facts.mode)||!['before_delivery','after_delivery'].includes(x.phase)||!day(x.asOf)||x.asOf!==x.journal.asOf||norm(x.contractId)!==norm(x.journal.contractId)||!norm(x.contractId))return review('context');
  const f=x.facts;if(['advance','returned','payments','principal'].some(k=>Object.hasOwn(f,k)||Object.hasOwn(x,k)))return review('parallel_payment_input');
  if(f.qualified!==true||f.specialContract!==false||f.disputed!==false||f.acceptance!=='none'||f.customerFault!==false||f.forceMajeure!==false||!money(f.price)||!f.price)return review('qualification');
@@ -74,37 +74,40 @@ export const calculate=guard(x=>{
  }
  if(x.claims.interests.length){
   const i=x.claims.interests[0];
-  // Fail closed until a server-owned, independently verified rate series is installed.
-  return review('trusted_rate_series_required');
-  if(['principal','payments','sameBreachPenalty'].some(k=>Object.hasOwn(i,k))||i.basis!=='395'||i.start!==d.overdueFrom||i.end!==x.asOf||i.rateSource!=='https://www.cbr.ru/hd_base/KeyRate/'||i.ratesVerified!==true||!Array.isArray(i.rates)||i.rates.some(r=>!obj(r)||!money(r.rateBps)||r.rateBps===0)||f.mode==='consumer_delay')return review('interest_basis_manual');
+  if(!trustedRates||trustedRates.source!=='https://www.cbr.ru/DailyInfoWebServ/DailyInfo.asmx')return review('trusted_rate_series_required');
+  if(['rates','ratesVerified','rateSource'].some(k=>Object.hasOwn(i,k)))return review('client_rate_override');
+  if(['principal','payments','sameBreachPenalty'].some(k=>Object.hasOwn(i,k))||i.basis!=='395'||i.start!==d.overdueFrom||i.end!==x.asOf||f.mode==='consumer_delay')return review('interest_basis_manual');
   const before=l.payments.filter(p=>p.kind==='refund'&&p.date<i.start).reduce((a,p)=>a+p.amount,0);
   const principal=l.advance-before;
   const payments=l.payments.filter(p=>p.kind==='refund'&&p.date>=i.start).map(p=>({id:norm(p.id),date:p.date,amount:p.amount}));
   if(principal<=0)return review('no_interest_principal');
-  const z=v3.interest({...i,principal,payments,sameBreachPenalty:false,paymentsVerified:true});if(!good(z)||z.balance!==balance)return review('interest_balance_mismatch');result.interest=z.amount;
+  const z=v3.interest({...i,principal,payments,sameBreachPenalty:false,paymentsVerified:true,rates:trustedRates.rates,ratesVerified:true,rateSource:trustedRates.source});if(!good(z)||z.balance!==balance)return review('interest_balance_mismatch');result.interest=z.amount;result.interestDetails={start:i.start,end:i.end,source:trustedRates.source,receivedAt:trustedRates.receivedAt,rates:trustedRates.rates};
  }
  if(x.claims.losses.length){
   const c=x.claims.losses[0];const z=v3.losses({verified:c.verified,excludedEvidence:used.map(evidence),items:[{...c,evidence:evidence(c),id:norm(c.id),eventId:norm(c.eventId)}]});if(!good(z))return z;result.losses=z.amount;
  }
  if(!balance&&!result.penalty&&!result.interest&&!result.losses)return review('no_remaining_claim');
  return result;
-});
+};
+export const calculate=guard(x=>calculateInternal(x,null));
 const required=['recipient','sender','contract','work','facts','requisites','attachments','date','signature'];
 const fieldOK=s=>typeof s==='string'&&s.trim().length>0&&s.length<=2000&&!/[\[\]{}<>]/u.test(s);
 const rub=n=>(Math.floor(n/100))+','+String(n%100).padStart(2,'0');
-export const render=guard(x=>{
+const renderInternal=(x,trustedRates)=>{
  if(!obj(x)||!obj(x.input)||!obj(x.fields)||!required.every(k=>fieldOK(x.fields[k]))||!day(x.fields.date)||x.fields.date!==x.input.asOf||norm(x.fields.contract)!==norm(x.input.contractId))return review('document_fields');
  // PostgreSQL canonical JSONB text and pinned SHA, loaded by trusted private adapter.
  if(typeof x.bodyText!=='string'||!/^([a-f0-9]{64})$/.test(x.expectedHash)||createHash('sha256').update(x.bodyText,'utf8').digest('hex')!==x.expectedHash)return review('template_hash');
  const body=JSON.parse(x.bodyText);if(body.version!=='V05'||body.status!=='draft'||!Array.isArray(body.templates))return review('template_version');
  const t=body.templates.find(t=>t.id===x.input.facts?.mode);if(!t||body.templates.filter(a=>a.id===t.id).length!==1)return review('template_mode');
- const r=calculate(x.input);if(!good(r))return r;
+ const r=calculateInternal(x.input,trustedRates);if(!good(r))return r;
  const template=r.phase==='before_delivery'?t.before:t.after;
  if(typeof template!=='string'||!template.endsWith('{{signature}}')||!template.includes('{{balance}}'))return review('template_structure');
- const vals={...x.fields,balance:rub(r.balance),advance:rub(r.advance),returned:rub(r.returned),due:r.due||'',noticeDate:x.input.noticeDate||'',demandDate:x.input.demandDate||'',principalLine:r.balance?'Требую вернуть '+rub(r.balance)+' руб.':'Основной долг погашен. Повторно его не требую.',sanctions:r.phase==='after_delivery'?(r.penalty?'Требую уплатить неустойку за '+(r.penaltyKind==='refund'?'просрочку возврата (ст. 31 и п. 5 ст. 28)':'просрочку работ (п. 5 ст. 28)')+' с '+r.penaltyDetails.start+' по '+r.penaltyDetails.end+', база '+rub(r.penaltyDetails.price)+' руб., ставка '+(r.penaltyDetails.rateBps/100)+'% в день, предел '+rub(r.penaltyDetails.limit)+' руб., сумма '+rub(r.penalty)+' руб.':r.losses?'Требую возместить подтвержденные убытки '+rub(r.losses)+' руб.':'Дополнительные денежные требования не заявлены.'):'',asOf:x.input.asOf};
+ const vals={...x.fields,balance:rub(r.balance),advance:rub(r.advance),returned:rub(r.returned),due:r.due||'',noticeDate:x.input.noticeDate||'',demandDate:x.input.demandDate||'',principalLine:r.balance?'Требую вернуть '+rub(r.balance)+' руб.':'Основной долг погашен. Повторно его не требую.',sanctions:r.phase==='after_delivery'?(r.penalty?'Требую уплатить неустойку за '+(r.penaltyKind==='refund'?'просрочку возврата (ст. 31 и п. 5 ст. 28)':'просрочку работ (п. 5 ст. 28)')+' с '+r.penaltyDetails.start+' по '+r.penaltyDetails.end+', база '+rub(r.penaltyDetails.price)+' руб., ставка '+(r.penaltyDetails.rateBps/100)+'% в день, предел '+rub(r.penaltyDetails.limit)+' руб., сумма '+rub(r.penalty)+' руб.':r.interest?'Требую уплатить проценты по ст. 395 ГК РФ с '+r.interestDetails.start+' по '+r.interestDetails.end+' в размере '+rub(r.interest)+' руб. по приложенному расчету на основании официального ряда ЦБ.':r.losses?'Требую возместить подтвержденные убытки '+rub(r.losses)+' руб.':'Дополнительные денежные требования не заявлены.'):'',asOf:x.input.asOf};
  if(r.phase==='before_delivery'&&(/\{\{(?:due|noticeDate|demandDate|sanctions)\}\}/.test(template)))return review('pre_delivery_template');
  const text=template.replace(/\{\{(\w+)\}\}/g,(_,k)=>Object.hasOwn(vals,k)?vals[k]:'{{UNKNOWN}}');
  if(/[\[\]{}<>]/u.test(text))return review('unfilled_template');
  return {...r,text,templateHash:x.expectedHash,internalOnly:true};
-});
+};
+export const render=guard(x=>renderInternal(x,null));
+export async function renderServer(x){try{const i=x?.input?.claims?.interests?.[0];if(!i)return renderInternal(x,null);if(['rates','ratesVerified','rateSource'].some(k=>Object.hasOwn(i,k)))return review('client_rate_override');const {getTrustedRates}=await import('./contractor-cbr-v05.mjs');return renderInternal(x,await getTrustedRates(i.start,i.end));}catch{return review('trusted_rate_unavailable')}}
 export const release=()=>review('V05_not_approved');
