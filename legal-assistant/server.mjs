@@ -30,6 +30,9 @@ const server=http.createServer(async(req,res)=>{
 });
 server.requestTimeout=10000;
 server.listen(Number(process.env.PORT)||10000,'0.0.0.0',async()=>{
+ if(process.env.FI019_RUN_V05_QA==='1'){
+  try{const {startupV05QA}=await import('./contractor-startup-v05.mjs');await startupV05QA()}catch(e){console.error('FI019_V05_NEON_QA FAIL '+String(e.message).replace(/[^a-zA-Z0-9_ -]/g,'').slice(0,80))}
+ }
  if(process.env.FI019_RUN_STARTUP_QA!=='1')return;
  try{
  const base='http://127.0.0.1:'+server.address().port;
