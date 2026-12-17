@@ -14,5 +14,6 @@ jobs:
         with:
           node-version: '22'
       - run: node legal-assistant/contractor-test-v04.mjs
+      - run: node legal-assistant/contractor-neon-replay-v04.mjs
       - run: node legal-assistant/contractor-test-v03.mjs
       - run: node legal-assistant/contractor-test.mjs
