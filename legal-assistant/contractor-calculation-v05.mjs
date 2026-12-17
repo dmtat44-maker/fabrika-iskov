@@ -1,0 +1,110 @@
+// FI-019 V05: closed internal workflow. No public release.
+import * as v3 from './contractor-calculation-v03.mjs';
+import {createHash} from 'node:crypto';
+const obj=x=>x!==null&&typeof x==='object'&&!Array.isArray(x);
+const money=x=>Number.isSafeInteger(x)&&x>=0;
+const norm=x=>typeof x==='string'?x.normalize('NFKC').trim().replace(/\s+/gu,' ').toLowerCase():'';
+const day=x=>typeof x==='string'&&/^(19|20|21)\d{2}-\d{2}-\d{2}$/.test(x)&&Number.isFinite(Date.parse(x+'T00:00:00Z'))&&new Date(x+'T00:00:00Z').toISOString().slice(0,10)===x?x:null;
+const review=reason=>({status:'review',reason,release:false,sale:false});
+const guard=f=>x=>{try{return f(x)}catch{return review('invalid_input')}};
+const good=x=>x?.status==='draft';
+const keys=['consumer_delay','consumer_voluntary','general_delay','general_voluntary'];
+const dedup=(xs,key)=>new Set(xs.map(key)).size===xs.length;
+const evidence=x=>norm(x.document)+'#'+norm(x.line);
+const clean=x=>typeof x==='string'&&x.length<=512&&!/[\p{C}\p{Default_Ignorable_Code_Point}]/u.test(x)&&norm(x)!=='';
+const validEvidence=x=>obj(x)&&clean(x.id)&&clean(x.document)&&typeof x.line==='string'&&/^[1-9]\d{0,8}$/.test(x.line);
+export const ledger=guard(x=>{
+ if(!obj(x)||!day(x.asOf)||!Array.isArray(x.payments)||!x.payments.length||x.payments.length>1000||x.verified!==true||!norm(x.contractId))return review('ledger');
+ const ps=x.payments;
+ if(ps.some(p=>!validEvidence(p)||!day(p.date)||p.date>x.asOf||!money(p.amount)||!p.amount||!['advance','refund'].includes(p.kind)||norm(p.contractId)!==norm(x.contractId)||p.verified!==true||!clean(p.bankId))||!dedup(ps,p=>norm(p.bankId))||!dedup(ps,p=>norm(p.id))||!dedup(ps,evidence))return review('payment_duplicate_or_invalid');
+ const sorted=[...ps].sort((a,b)=>a.date.localeCompare(b.date)||a.kind.localeCompare(b.kind));
+ let advance=0n,returned=0n;
+ for(const p of sorted){if(p.kind==='advance')advance+=BigInt(p.amount);else returned+=BigInt(p.amount);if(returned>advance||advance>BigInt(Number.MAX_SAFE_INTEGER))return review('payment_balance')}
+ if(!advance)return review('no_advance');
+ return {status:'draft',advance:Number(advance),returned:Number(returned),balance:Number(advance-returned),payments:sorted,asOf:x.asOf};
+});
+const holdings=guard(x=>{
+ if(!obj(x)||!Array.isArray(x.holdings)||x.holdings.some(h=>!validEvidence(h)||!norm(h.eventId)||!money(h.amount)||h.disputed!==false||h.verified!==true||!day(h.date)||h.date>x.asOf||!['work','expense','contractor_loss'].includes(h.kind))||!dedup(x.holdings,h=>norm(h.id))||!dedup(x.holdings,evidence)||!dedup(x.holdings,h=>norm(h.eventId)))return review('holdings');
+ const hs=x.holdings;
+ for(const h of hs){
+  if(h.kind==='contractor_loss')return review('contractor_loss_manual');
+  if(h.date>x.noticeDate)return review('holding_after_notice');
+  if(h.kind==='expense'&&h.workPriceOverlap==='included'){
+   const work=hs.find(w=>w.kind==='work'&&norm(w.id)===norm(h.workId));
+   if(!work)return review('expense_without_work');
+   const total=hs.filter(e=>e.kind==='expense'&&e.workPriceOverlap==='included'&&norm(e.workId)===norm(work.id)).reduce((a,e)=>a+BigInt(e.amount),0n);
+   if(total>BigInt(work.amount))return review('expense_exceeds_work');
+  }
+ }
+ if(hs.some(h=>h.kind==='expense'&&!['included','excluded'].includes(h.workPriceOverlap)))return review('expense_overlap');
+ // Nonzero disputed/contractual/setoff deductions are deliberately manual until independent admission.
+ if(x.mode!=='consumer_delay'&&hs.some(h=>h.amount>0))return review('deduction_or_setoff_manual');
+ return {status:'draft',holdings:hs};
+});
+export const calculate=guard(x=>{
+ if(!obj(x)||!obj(x.facts)||!obj(x.journal)||!keys.includes(x.facts.mode)||!['before_delivery','after_delivery'].includes(x.phase)||!day(x.asOf)||x.asOf!==x.journal.asOf||norm(x.contractId)!==norm(x.journal.contractId)||!norm(x.contractId))return review('context');
+ const f=x.facts;if(['advance','returned','payments','principal'].some(k=>Object.hasOwn(f,k)||Object.hasOwn(x,k)))return review('parallel_payment_input');
+ if(f.qualified!==true||f.specialContract!==false||f.disputed!==false||f.acceptance!=='none'||f.customerFault!==false||f.forceMajeure!==false||!money(f.price)||!f.price)return review('qualification');
+ if(f.mode!=='consumer_delay'&&f.zeroDeductionsVerified!==true)return review('deduction_confirmation_required');
+ const l=ledger(x.journal);if(!good(l))return l;
+ const pre=x.phase==='before_delivery';
+ const notice=pre?x.asOf:x.noticeDate;
+ if(!day(notice)||notice>x.asOf||pre&&(x.noticeDate!=null||x.demandDate!=null)||!pre&&(!day(x.demandDate)||x.demandDate<notice||x.demandDate>x.asOf||f.deliveryConfirmed!==true)||pre&&f.deliveryConfirmed!==false)return review('delivery');
+ const h=holdings({...f,asOf:x.asOf,noticeDate:notice});if(!good(h))return h;
+ if(l.payments.some(p=>h.holdings.some(q=>evidence(p)===evidence(q)||norm(p.id)===norm(q.id))))return review('cross_group_duplicate');
+ if(l.payments.some(p=>p.kind==='advance'&&p.date>notice))return review('advance_after_notice');
+ const balance=l.balance;
+ if(pre){if(!balance)return review('no_principal');if(x.claims!=null||x.deadline!=null)return review('premature_calculation');return {status:'draft',balance,advance:l.advance,returned:l.returned,phase:x.phase,release:false,sale:false}}
+ if(!obj(x.deadline)||['mode','noticeReceived','demandReceived'].some(k=>Object.hasOwn(x.deadline,k)))return review('parallel_dates');
+ const d=v3.deadline({...x.deadline,mode:f.mode,noticeReceived:notice,demandReceived:x.demandDate});if(!good(d)||!day(d.due)||!day(d.overdueFrom))return review('deadline');
+ if(!obj(x.claims)||!Array.isArray(x.claims.penalties)||!Array.isArray(x.claims.interests)||!Array.isArray(x.claims.losses)||x.claims.penalties.length+x.claims.interests.length+x.claims.losses.length>1)return review('combined_claims_manual');
+ const balanceAtDue=l.payments.filter(p=>p.date<=d.due).reduce((a,p)=>a+(p.kind==='advance'?p.amount:-p.amount),0);
+ const result={status:'draft',phase:x.phase,balanceAtDue,penaltyKind:null,balance,advance:l.advance,returned:l.returned,due:d.due,overdueFrom:d.overdueFrom,penalty:0,interest:0,losses:0,release:false,sale:false};
+ const used=[...l.payments,...h.holdings];
+ const claims=[...x.claims.penalties,...x.claims.interests,...x.claims.losses];
+ if(claims.some(c=>!validEvidence(c)||norm(c.contractId)!==norm(x.contractId)||used.some(u=>evidence(u)===evidence(c)||norm(u.id)===norm(c.id)||norm(u.eventId)&&norm(u.eventId)===norm(c.eventId))))return review('claim_evidence');
+ if(x.claims.penalties.length){
+  const p=x.claims.penalties[0];if(f.mode!=='consumer_delay'||p.price!==f.price||p.priorUsed!==0||!Array.isArray(p.previousPeriods)||p.previousPeriods.length||!day(p.start)||!day(p.end)||p.end>x.asOf||!day(p.priceDate)||p.priceDate>x.asOf||p.priceDate!==x.asOf||p.priceAssessmentBasis!=='as_of_draft'||!clean(p.priceEvidence))return review('penalty_basis');
+  if(p.breach==='refund'){
+   if(p.start!==d.overdueFrom)return review('refund_period');
+   if(balanceAtDue===0){if(!balance)return review('no_remaining_claim');return review('no_refund_delay');}
+   if(l.payments.some(q=>q.kind==='refund'&&q.date>=p.start))return review('refund_penalty_payment_manual');
+  }else if(!['work_start','work_end'].includes(p.breach)||!day(x.workOverdueFrom)||p.start!==x.workOverdueFrom||p.end>notice||p.end>x.demandDate)return review('work_period');
+  const z=v3.penalty(p);if(!good(z))return z;result.penalty=z.amount;result.penaltyKind=p.breach;result.penaltyDetails={start:p.start,end:p.end,price:p.price,rateBps:p.rateBps,limit:z.limit};
+ }
+ if(x.claims.interests.length){
+  const i=x.claims.interests[0];
+  // Fail closed until a server-owned, independently verified rate series is installed.
+  return review('trusted_rate_series_required');
+  if(['principal','payments','sameBreachPenalty'].some(k=>Object.hasOwn(i,k))||i.basis!=='395'||i.start!==d.overdueFrom||i.end!==x.asOf||i.rateSource!=='https://www.cbr.ru/hd_base/KeyRate/'||i.ratesVerified!==true||!Array.isArray(i.rates)||i.rates.some(r=>!obj(r)||!money(r.rateBps)||r.rateBps===0)||f.mode==='consumer_delay')return review('interest_basis_manual');
+  const before=l.payments.filter(p=>p.kind==='refund'&&p.date<i.start).reduce((a,p)=>a+p.amount,0);
+  const principal=l.advance-before;
+  const payments=l.payments.filter(p=>p.kind==='refund'&&p.date>=i.start).map(p=>({id:norm(p.id),date:p.date,amount:p.amount}));
+  if(principal<=0)return review('no_interest_principal');
+  const z=v3.interest({...i,principal,payments,sameBreachPenalty:false,paymentsVerified:true});if(!good(z)||z.balance!==balance)return review('interest_balance_mismatch');result.interest=z.amount;
+ }
+ if(x.claims.losses.length){
+  const c=x.claims.losses[0];const z=v3.losses({verified:c.verified,excludedEvidence:used.map(evidence),items:[{...c,evidence:evidence(c),id:norm(c.id),eventId:norm(c.eventId)}]});if(!good(z))return z;result.losses=z.amount;
+ }
+ if(!balance&&!result.penalty&&!result.interest&&!result.losses)return review('no_remaining_claim');
+ return result;
+});
+const required=['recipient','sender','contract','work','facts','requisites','attachments','date','signature'];
+const fieldOK=s=>typeof s==='string'&&s.trim().length>0&&s.length<=2000&&!/[\[\]{}<>]/u.test(s);
+const rub=n=>(Math.floor(n/100))+','+String(n%100).padStart(2,'0');
+export const render=guard(x=>{
+ if(!obj(x)||!obj(x.input)||!obj(x.fields)||!required.every(k=>fieldOK(x.fields[k]))||!day(x.fields.date)||x.fields.date!==x.input.asOf||norm(x.fields.contract)!==norm(x.input.contractId))return review('document_fields');
+ // PostgreSQL canonical JSONB text and pinned SHA, loaded by trusted private adapter.
+ if(typeof x.bodyText!=='string'||!/^([a-f0-9]{64})$/.test(x.expectedHash)||createHash('sha256').update(x.bodyText,'utf8').digest('hex')!==x.expectedHash)return review('template_hash');
+ const body=JSON.parse(x.bodyText);if(body.version!=='V05'||body.status!=='draft'||!Array.isArray(body.templates))return review('template_version');
+ const t=body.templates.find(t=>t.id===x.input.facts?.mode);if(!t||body.templates.filter(a=>a.id===t.id).length!==1)return review('template_mode');
+ const r=calculate(x.input);if(!good(r))return r;
+ const template=r.phase==='before_delivery'?t.before:t.after;
+ if(typeof template!=='string'||!template.endsWith('{{signature}}')||!template.includes('{{balance}}'))return review('template_structure');
+ const vals={...x.fields,balance:rub(r.balance),advance:rub(r.advance),returned:rub(r.returned),due:r.due||'',noticeDate:x.input.noticeDate||'',demandDate:x.input.demandDate||'',principalLine:r.balance?'Требую вернуть '+rub(r.balance)+' руб.':'Основной долг погашен. Повторно его не требую.',sanctions:r.phase==='after_delivery'?(r.penalty?'Требую уплатить неустойку за '+(r.penaltyKind==='refund'?'просрочку возврата (ст. 31 и п. 5 ст. 28)':'просрочку работ (п. 5 ст. 28)')+' с '+r.penaltyDetails.start+' по '+r.penaltyDetails.end+', база '+rub(r.penaltyDetails.price)+' руб., ставка '+(r.penaltyDetails.rateBps/100)+'% в день, предел '+rub(r.penaltyDetails.limit)+' руб., сумма '+rub(r.penalty)+' руб.':r.losses?'Требую возместить подтвержденные убытки '+rub(r.losses)+' руб.':'Дополнительные денежные требования не заявлены.'):'',asOf:x.input.asOf};
+ if(r.phase==='before_delivery'&&(/\{\{(?:due|noticeDate|demandDate|sanctions)\}\}/.test(template)))return review('pre_delivery_template');
+ const text=template.replace(/\{\{(\w+)\}\}/g,(_,k)=>Object.hasOwn(vals,k)?vals[k]:'{{UNKNOWN}}');
+ if(/[\[\]{}<>]/u.test(text))return review('unfilled_template');
+ return {...r,text,templateHash:x.expectedHash,internalOnly:true};
+});
+export const release=()=>review('V05_not_approved');
