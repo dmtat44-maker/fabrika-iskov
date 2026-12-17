@@ -30,6 +30,7 @@ const server=http.createServer(async(req,res)=>{
 });
 server.requestTimeout=10000;
 server.listen(Number(process.env.PORT)||10000,'0.0.0.0',async()=>{
+ if(process.env.FI019_RUN_CBR_DIAG==='1'){const {inspectCBR}=await import('./contractor-cbr-diagnostic.mjs');await inspectCBR()}
  if(process.env.FI019_RUN_V05_QA==='1'){
   try{const {startupV05QA}=await import('./contractor-startup-v05.mjs');await startupV05QA()}catch(e){console.error('FI019_V05_NEON_QA FAIL '+String(e.message).replace(/[^a-zA-Z0-9_ -]/g,'').slice(0,80))}
  }
