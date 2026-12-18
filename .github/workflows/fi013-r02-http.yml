@@ -1,0 +1,30 @@
+name: FI-013 isolated HTTP probe
+on:
+  push:
+    branches: [qa/fi013-r02-http]
+    paths: ['.github/workflows/fi013-r02-http.yml']
+permissions: {}
+concurrency:
+  group: fi013-r02-http
+  cancel-in-progress: false
+jobs:
+  probe:
+    if: github.ref == 'refs/heads/qa/fi013-r02-http'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Read-only test branch health
+        run: |
+          python3 - <<'PY'
+          import json, urllib.request, urllib.error
+          url='https://br-frosty-bar-bhvdo1yn-fi013test.compute.c-10.eu-central-1.aws.neon.tech/health'
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          with opener.open(urllib.request.Request(url,method='GET'),timeout=20) as r:
+              assert r.status==200, 'unexpected HTTP status'
+              data=json.load(r)
+          assert data.get('ok') is True, 'health not OK'
+          assert data.get('branch_ok') is True, 'test branch not verified'
+          print('FI013_HTTP_CLOUD_PASS: HTTP 200, test branch confirmed, GET only')
+          PY
