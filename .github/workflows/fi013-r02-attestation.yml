@@ -1,0 +1,48 @@
+name: FI-013 R02 cloud attestation
+on:
+  push:
+    branches: [qa/fi013-r02-http]
+    paths: ['.github/workflows/fi013-r02-attestation.yml']
+permissions: {}
+concurrency:
+  group: fi013-r02-attestation
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/qa/fi013-r02-http'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Verify live source manifest and QA route isolation
+        run: |
+          python3 - <<'PY'
+          import json, urllib.request, urllib.error
+          base='https://br-frosty-bar-bhvdo1yn-fi013r02qa.compute.c-10.eu-central-1.aws.neon.tech'
+          pin='e1543fb1f53c8faf749f760b8778f1a72c8636d6ebaa68d40e236ee336e657fc'
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def call(path,method='GET'):
+              req=urllib.request.Request(base+path,method=method)
+              try:
+                  with opener.open(req,timeout=30) as r:
+                      return r.status,json.load(r)
+              except urllib.error.HTTPError as e:
+                  return e.code,json.load(e)
+          status,data=call('/health')
+          print('HEALTH_HTTP',status,json.dumps(data,sort_keys=True))
+          assert status==200 and data.get('ok') is True
+          assert data.get('code')=='SOURCE_ATTESTATION_PASS'
+          assert data.get('manifestHash')==pin
+          assert data.get('release')=='FI013-PREFLIGHT-QA-20261218-R02'
+          assert data.get('fileCount')==5
+          assert data.get('productionAuthorized') is False
+          assert data.get('sendPerformed') is False
+          print('FI013_R02_LIVE_ATTESTATION_PASS')
+          for path,method in [('/dispatch','GET'),('/edit-media-23','GET'),('/health','POST')]:
+              status,data=call(path,method)
+              assert status==404 and data.get('code')=='QA_ROUTE_DENIED'
+              assert data.get('sendPerformed') is False
+              print('QA_ROUTE_DENIED_PASS',method,path,status)
+          print('FI013_R02_CLOUD_QA_PASS')
+          PY
