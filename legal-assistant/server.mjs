@@ -30,6 +30,7 @@ const server=http.createServer(async(req,res)=>{
 });
 server.requestTimeout=10000;
 server.listen(Number(process.env.PORT)||10000,'0.0.0.0',async()=>{
+ if(process.env.FI019_RUN_V06_QA==='1'||process.env.FI019_RUN_V07_QA==='1'||process.env.FI019_RUN_V08_QA==='1'){try{const {startupV08QA}=await import('./contractor-startup-v08.mjs');await startupV08QA()}catch(e){console.error('FI019_V08_QA FAIL '+String(e.message).replace(/[^a-zA-Z0-9_ -]/g,'').slice(0,120))}}
  if(process.env.FI019_RUN_V06_QA==='1'||process.env.FI019_RUN_V07_QA==='1'){try{const {startupV07QA}=await import('./contractor-startup-v07.mjs');await startupV07QA()}catch(e){console.error('FI019_V07_QA FAIL '+String(e.message).replace(/[^a-zA-Z0-9_ -]/g,'').slice(0,120))}}
  if(process.env.FI019_RUN_V06_QA==='1'){try{const {startupV06QA}=await import('./contractor-startup-v06.mjs');await startupV06QA()}catch(e){console.error('FI019_V06_QA FAIL '+String(e.message).replace(/[^a-zA-Z0-9_ -]/g,'').slice(0,120))}}
  if(process.env.FI019_RUN_V051_QA==='1'){try{const {startupV051QA}=await import('./contractor-startup-v051.mjs');await startupV051QA()}catch(e){console.error('FI019_V051_QA FAIL '+String(e.message).replace(/[^a-zA-Z0-9_ -]/g,'').slice(0,120))}}
@@ -53,4 +54,5 @@ server.listen(Number(process.env.PORT)||10000,'0.0.0.0',async()=>{
  console.log('FI019_STARTUP_QA PASS auth=401 invalid=400 raw=400 parallel=6 delta=6 jobs=1');
  }catch(e){console.error('FI019_STARTUP_QA FAIL '+(e.message||'unknown').replace(/[^a-zA-Z0-9_ -]/g,'').slice(0,40));}
 });
+
 
