@@ -1,0 +1,22 @@
+name: FI-019 calendar 2027 isolated QA
+on:
+  push:
+    branches: [fi019-calendar-2027-check]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node legal-assistant/contractor-test-v08.mjs
+      - run: node legal-assistant/contractor-adapter-test-v08.mjs
+      - run: node legal-assistant/contractor-review-test-v08.mjs
+      - run: node legal-assistant/contractor-independent-test-v08.mjs
+      - run: node legal-assistant/contractor-calendar-2027-test.mjs

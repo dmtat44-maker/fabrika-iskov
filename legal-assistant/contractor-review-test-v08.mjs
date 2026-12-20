@@ -21,7 +21,7 @@ fails(()=>parseRateResponse(wrap(dec),'2026-12-11','2026-12-14'));
 eq(parseRateResponse(wrap(dec.filter(r=>r[0]!=='2026-12-12')),'2026-12-11','2026-12-14').rates,[{from:'2026-12-11',rateBps:1400}]);
 eq(parseRateResponse(wrap([['2026-05-08','14.5'],['2026-05-12','14.5']]),'2026-05-09','2026-05-11','2026-05-08','2026-05-12').rates,[{from:'2026-05-09',rateBps:1450}]);
 eq(Object.keys(serverCalendar('2025-12-22',10)).at(-1),'2026-01-12');
-eq(workingDay('2026-01-09'),false);eq(workingDay('2026-12-31'),false);fails(()=>workingDay('2027-01-01'));
+eq(workingDay('2026-01-09'),false);eq(workingDay('2026-12-31'),false);eq(workingDay('2027-01-01'),false);fails(()=>workingDay('2028-01-01'));
 const pay=(id,kind,amount,date)=>({id,bankId:id,kind,amount,date,contractId:'QA',document:id,line:'1',verified:true});
 const facts={mode:'general_delay',qualified:true,specialCalendar:false,specialContract:false,disputed:false,acceptance:'none',customerFault:false,forceMajeure:false,price:10000000,deliveryConfirmed:true,holdings:[],zeroDeductionsVerified:true,contractPenalty:'absent',contractPenaltyEvidence:'contract clause'};
 const base={facts,contractId:'QA',phase:'after_delivery',asOf:'2026-12-17',noticeDate:'2026-12-01',demandDate:'2026-12-07',journal:{contractId:'QA',asOf:'2026-12-17',verified:true,payments:[pay('a','advance',5000000,'2026-12-01')]},deadline:{regime:'federal_five_day',rule:'article314',article314Applicable:true,days:7},claims:{penalties:[],interests:[],losses:[]}};
@@ -50,4 +50,3 @@ try{
  const ar=await render(april);eq(ar.status,'draft');eq(ar.interest,9144);eq(ar.balance,2500000);
 }finally{globalThis.fetch=oldFetch}
 console.log('PASS CA V08 REVIEW '+n+' assertions');
-
