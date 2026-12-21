@@ -145,7 +145,7 @@ jobs:
            const a=Buffer.from(req.headers.get(webhook?'x-telegram-bot-api-secret-token':'authorization')||''),b=Buffer.from(webhook?(secret||''):'Bearer '+(secret||''));
            if(!secret||a.length!==b.length||!timingSafeEqual(a,b))return reply({ok:false},401);
            if(process.env.NEON_BRANCH_ID!=='br-frosty-bar-bhvdo1yn'||!process.env.DATABASE_URL||!process.env.FI_TEST_TOKEN)return reply({ok:false,stage:'configuration'},503);
-           if(path==='/organizer-live-read-qa'){try{if(process.env.NEON_BRANCH_ID!=='br-frosty-bar-bhvdo1yn'||process.env.FI_ORGANIZER_QA!=='true')return reply({ok:false},403);const tasks=await livePccTasks();return reply({ok:true,mode:'PCC_READ_ONLY',count:tasks.length,sha256:createHash('sha256').update(JSON.stringify(tasks)).digest('hex')});}catch{return reply({ok:false,stage:'live-read'},503);}}
+           if(path==='/organizer-live-read-qa'){try{if(process.env.NEON_BRANCH_ID!=='br-frosty-bar-bhvdo1yn'||process.env.FI_ORGANIZER_QA!=='true')return reply({ok:false},403);const tasks=await livePccTasks();return reply({ok:true,mode:'PCC_READ_ONLY',count:tasks.length,sha256:createHash('sha256').update(JSON.stringify(tasks)).digest('hex')});}catch(e){console.log('FI024_LIVE_READ_FAIL '+String(e?.message||'unknown').replace(/[^A-Z_]/g,'').slice(0,80));return reply({ok:false,stage:'live-read'},503);}}
            if(path==='/organizer-qa'){
            try{
             const org=await orgInstance();
@@ -206,6 +206,7 @@ jobs:
                if(!u||!Number.isSafeInteger(u.update_id)||u.update_id<0)return reply({ok:false,stage:'update'},400);
                // Preserve the FI-013 webhook: only organizer-specific updates are intercepted.
                          if(u.message?.chat?.type==='private'&&typeof u.message.text==='string'&&/^\/start(?:@[A-Za-z0-9_]+)?(?:\s|$)/.test(u.message.text))return reply({ok:true,result:'test-start-ack'});
+               if(typeof u.message?.text==='string'&&/^\/pcc(?:@[A-Za-z0-9_]+)?\s*$/.test(u.message.text)){try{return await handleLivePcc(u);}catch{return reply({ok:false,stage:'live-pcc'},503);}}
                const isOrganizer=(typeof u.message?.text==='string'&&/^\/(tasks|organizer)(?:@[A-Za-z0-9_]+)?(?:\s|$)/.test(u.message.text))||(typeof u.callback_query?.data==='string'&&u.callback_query.data.startsWith('org:'));
                          if(isOrganizer){
                            try{const org=await orgInstance();await org.handle(u,orgApi);return reply({ok:true,result:'organizer-handled'});}
@@ -448,7 +449,7 @@ jobs:
                       req=urllib.request.Request(url,data=json.dumps(body).encode() if body is not None else None,headers=headers or {},method=method)
                       with urllib.request.urlopen(req,timeout=45) as r: return json.load(r)
                   except Exception as e:
-                      print('QA_HTTP_FAIL '+type(e).__name__,flush=True)
+                      print('QA_HTTP_FAIL '+type(e).__name__+' status='+str(getattr(e,'code','unknown')),flush=True)
                       if n==2 or body is not None: sys.exit('QA_HTTP_EXHAUSTED')
                       time.sleep(2**(n+1))
           project='winter-bonus-54939231';branch='br-frosty-bar-bhvdo1yn';root='https://console.neon.tech/api/v2/projects/'+project+'/branches/'+branch
@@ -456,7 +457,7 @@ jobs:
           b=call(root,headers=h).get('branch',{})
           if b.get('id')!=branch or b.get('default') is not False or b.get('primary') is True:sys.exit('BRANCH_GUARD')
           f=call(root+'/functions/fi013test',headers=h);f=f.get('function',f)
-          if (f.get('active_deployment') or {}).get('id')!=14:sys.exit('BASE_DEPLOYMENT_CHANGED')
+          if (f.get('active_deployment') or {}).get('id')!=15:sys.exit('BASE_DEPLOYMENT_CHANGED')
           url=f.get('invocation_url','').rstrip('/')
           if url!='https://br-frosty-bar-bhvdo1yn-fi013test.compute.c-10.eu-central-1.aws.neon.tech':sys.exit('URL_GUARD')
           def tg(method,body):
@@ -480,7 +481,7 @@ jobs:
               f=call(root+'/functions/fi013test',headers=h);f=f.get('function',f)
               d=f.get('current_deployment') or {}
               if d.get('status')=='failed':sys.exit('DEPLOY_FAILED')
-              if d.get('status')=='completed' and d.get('id')!=14 and (f.get('active_deployment') or {}).get('id')==d.get('id'):break
+              if d.get('status')=='completed' and d.get('id')!=15 and (f.get('active_deployment') or {}).get('id')==d.get('id'):break
               time.sleep(4)
           else:sys.exit('DEPLOY_NOT_CONFIRMED')
           health=call(url+'/health')
