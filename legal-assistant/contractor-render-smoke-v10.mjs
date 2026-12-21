@@ -42,4 +42,4 @@ const proof=JSON.stringify({result:'FI019_V10_LIVE_RATE_REPLAY_PASS',commit:proc
 console.log(proof);
 createServer((req,res)=>{if(req.url!=='/'){res.statusCode=404;res.end();return;}res.setHeader('content-type','application/json');res.end(proof);}).listen(Number(process.env.PORT)||10000,'0.0.0.0');
 
-if(process.env.FI019_V101_APP_URL){const {startCloudQA}=await import('./contractor-cloud-v101.mjs');startCloudQA();}
+if(process.env.FI019_V103_ENABLED==='1'){const {startCloudQA}=await import('./contractor-cloud-v103.mjs');startCloudQA();}else if(process.env.FI019_V101_APP_URL){const {startCloudQA}=await import('./contractor-cloud-v101.mjs');startCloudQA();}
