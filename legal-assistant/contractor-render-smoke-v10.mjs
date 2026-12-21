@@ -41,3 +41,5 @@ assert.equal(first.release,false);
 const proof=JSON.stringify({result:'FI019_V10_LIVE_RATE_REPLAY_PASS',commit:process.env.RENDER_GIT_COMMIT??null,identicalDocument:true,interestKopecks:first.interest,rateSource:first.interestDetails.source,responseSha256:first.rateAudit.responseSha256,release:false,sale:false});
 console.log(proof);
 createServer((req,res)=>{if(req.url!=='/'){res.statusCode=404;res.end();return;}res.setHeader('content-type','application/json');res.end(proof);}).listen(Number(process.env.PORT)||10000,'0.0.0.0');
+
+if(process.env.FI019_V101_APP_URL){const {startCloudQA}=await import('./contractor-cloud-v101.mjs');startCloudQA();}
