@@ -1,0 +1,27 @@
+name: FI019 V10.1 gated QA
+on:
+  push:
+    branches: [fi019-contractor-v10-qa]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: legal-assistant
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: |
+          node contractor-test-v10.mjs
+          node contractor-review-test-v10.mjs
+          node contractor-gates-test-v10.mjs
+          node contractor-calendar-test-v10.mjs
+          node --check contractor-adapter-v10.1.mjs
+          node --check contractor-cloud-v101.mjs
+          node contractor-cloud-v101.mjs --emit-synthetic > /dev/null
