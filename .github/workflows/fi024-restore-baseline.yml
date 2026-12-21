@@ -1,0 +1,461 @@
+name: FI-024 restore verified QA baseline
+on:
+  push:
+    branches: ['qa/fi024-organizer']
+    paths: ['.github/workflows/fi024-restore-baseline.yml']
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: fi013-test-preflight
+  cancel-in-progress: false
+jobs:
+  qa:
+    if: github.ref == 'refs/heads/qa/fi024-organizer'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Build exact deployed V09 organizer baseline plus schedule handler
+        run: |
+          mkdir -p /tmp/fi024-schedule-build
+          cd /tmp/fi024-schedule-build
+          npm init -y >/dev/null
+          npm install --ignore-scripts --no-audit --no-fund pg@8.23.1 >/dev/null
+          cat > index.mjs <<'JS'
+          import pg from 'pg';
+          import {createOrganizer, googlePcc, pgJournal, resolveOwnerId, moscow, schedule, selectTasks} from './organizer.mjs';
+          import {timingSafeEqual,createSign,createHash} from 'node:crypto';
+          const chat=-1006038324434;
+          const pool=new pg.Pool({connectionString:process.env.DATABASE_URL,max:1});
+          pool.on('error',()=>{});
+          const reply=(obj,status=200)=>Response.json(obj,{status});
+          const orgPool=new pg.Pool({connectionString:process.env.DATABASE_URL,max:4});
+          orgPool.on('error',()=>{});
+          const orgApi={async call(method,body){
+           if(!['getMe','sendMessage','answerCallbackQuery'].includes(method))throw Error('ORG_METHOD');
+           const r=await fetch('https://api.telegram.org/bot'+process.env.FI_TEST_TOKEN+'/'+method,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body),redirect:'error',signal:AbortSignal.timeout(15000)});
+           const d=await r.json();if(!r.ok||d.ok!==true)throw Error('ORG_TELEGRAM');return d.result;
+          }};
+          async function orgInstance(){
+           if(process.env.NEON_BRANCH_ID!=='br-frosty-bar-bhvdo1yn'||process.env.FI_ORGANIZER_QA!=='true')throw Error('ORG_DISABLED');
+           const bot=await orgApi.call('getMe',{});
+           if(bot?.username?.toLowerCase()!=='fabrika_iskov_testbot'.replaceAll('_','')||bot.is_bot!==true)throw Error('ORG_WRONG_BOT');
+           const ownerId=await resolveOwnerId(orgPool);
+           const credential=JSON.parse(process.env.FI_PCC_GOOGLE_READONLY_JSON||'');
+           if(credential.type!=='service_account'||credential.client_email!=='fi-pcc-reader@fabrika-iskov.iam.gserviceaccount.com')throw Error('ORG_WRONG_CREDENTIAL');
+           const pcc=googlePcc({spreadsheetId:'1yI9UrfFlxvbk6pexBgAyaBtGMLfAFZw7M2zlJmP5f4c',credential});
+           return {...createOrganizer({ownerId,enabled:true,pcc,journal:pgJournal(orgPool)}),pcc,ownerId};
+          }
+          
+          
+          
+          const schedulerNames={'FI-024 organizer morning':'morning','FI-024 organizer reminders':'reminders','FI-024 schedule smoke once':'qa'};
+          async function orgSchedule(req,path){
+           if(process.env.NEON_BRANCH_ID!=='br-frosty-bar-bhvdo1yn'||process.env.FI_ORGANIZER_QA!=='true')return reply({ok:false},403);
+           const h=req.headers.get('x-neon-trigger-invocation-id');
+           if(req.method!=='POST'||!h||h.length>250)return reply({ok:false},401);
+           let body;try{const raw=await req.text();if(raw.length>65536)return reply({ok:false},413);body=JSON.parse(raw)}catch{return reply({ok:false},400)}
+           if(body.version!==1||body.invocation_id!==h||body.trigger?.type!=='schedule'||!/^trigger-[a-f0-9-]+$/.test(body.trigger?.id||''))return reply({ok:false},403);
+           const at=new Date(body.data?.scheduled_at||'');
+           if(!Number.isFinite(at.getTime()))return reply({ok:false},400);
+           const delta=Date.now()-at.getTime();
+           if(delta>300000||delta< -30000)return reply({ok:true,skipped:'stale-schedule'});
+           const qa=path==='/organizer-schedule-qa',kind=schedulerNames[body.trigger.name],m=moscow(at);
+           const slot=schedule[m.time];
+           if(qa?kind!=='qa':!slot||!(kind==='morning'&&slot==='morning'||kind==='reminders'&&['afternoon','evening'].includes(slot)))return reply({ok:false},403);
+           const key=qa?'QA-SCHEDULE-20261216':m.day+':'+slot;
+           let claimed=false;
+           try{
+            const c=await orgPool.query("INSERT INTO fi_organizer.schedule_runs(run_key,invocation_id,scheduled_at,mode,slot,state) VALUES($1,$2,$3,$4,$5,'processing') ON CONFLICT DO NOTHING RETURNING run_key",[key,h,at.toISOString(),qa?'qa':'live',qa?'qa':slot]);
+            if(!c.rowCount)return reply({ok:true,duplicate:true});
+            claimed=true;
+            const org=await orgInstance();
+            let summary,messageId=null;
+            if(qa){
+             const tasks=await org.pcc.read(),expected=selectTasks(tasks,m.day).map(x=>x.id);
+             const claims=new Set(),messages=[];
+             const journal={reserve:async k=>{if(claims.has(k))return false;claims.add(k);return true},finish:async()=>{}};
+             const fake={call:async(method,payload)=>{if(method!=='sendMessage'||payload.chat_id!==org.ownerId)throw Error('QA_API_GUARD');messages.push(payload);return {message_id:messages.length,chat:{id:org.ownerId,type:'private'}}}};
+             const check=createOrganizer({ownerId:org.ownerId,enabled:true,pcc:{read:async()=>tasks},journal});
+             const slots=[];
+             for(const time of ['06:30','11:00','16:00']){
+              const t=new Date(m.day+'T'+time+':00Z'),first=await check.tick(fake,t),second=await check.tick(fake,t);
+              if(first.eligible!==expected.length||first.sent!==expected.length||first.uncertain!==0||second.sent!==0||second.skipped!==expected.length)throw Error('QA_SLOT_CHECK');
+              slots.push({time:moscow(t).time,eligible:first.eligible,repeat_sent:second.sent});
+             }
+             const tg=await orgApi.call('sendMessage',{chat_id:org.ownerId,text:'FI-024 · ТЕСТ автоматического планировщика\nNeon запустил проверку по расписанию.\n09:30 / 14:00 / 19:00 МСК — проверены на тестовых задачах.\nПовторная отправка: 0.\nРабочий PCC не изменялся.'});
+             if(!Number.isSafeInteger(tg.message_id)||tg.chat?.id!==org.ownerId||tg.chat?.type!=='private')throw Error('QA_RECEIPT');
+             messageId=tg.message_id;
+             summary={slots,eligible_ids:expected,scheduler_invoked:true,real_qa_message:true,slot_delivery_simulated:true};
+            }else{
+             summary=await org.tick(orgApi,at);
+             if(summary.outside||summary.disabled||summary.uncertain>0)throw Error('SCHEDULE_UNCERTAIN');
+            }
+            await orgPool.query("UPDATE fi_organizer.schedule_runs SET state='complete',summary=$2::jsonb,message_id=$3,finished_at=now() WHERE run_key=$1 AND state='processing'",[key,JSON.stringify(summary),messageId]);
+            console.log('FI024_SCHEDULE_OK '+JSON.stringify({key,mode:qa?'qa':'live',scheduled_at:at.toISOString(),summary,message_id:messageId}));
+            return reply({ok:true,summary});
+           }catch(e){
+            if(claimed){try{await orgPool.query("UPDATE fi_organizer.schedule_runs SET state='uncertain',finished_at=now() WHERE run_key=$1 AND state='processing'",[key])}catch{};console.log('FI024_SCHEDULE_UNCERTAIN '+key);return reply({ok:true,uncertain:true});}
+            return reply({ok:false},503);
+           }
+          }
+          
+          export default {async fetch(req){
+           const path=new URL(req.url).pathname;
+           if(['/organizer-tick','/organizer-schedule-qa'].includes(path))return orgSchedule(req,path);
+           if(path==='/health')return reply({ok:true,mode:'pcc-media-v09',branch_ok:process.env.NEON_BRANCH_ID==='br-frosty-bar-bhvdo1yn'});
+           if(!['/test-send','/pcc-check','/pcc-qa','/photo-e2e','/webhook-test','/manual-gate-test','/concurrency-qa','/organizer-qa'].includes(path)||req.method!=='POST')return reply({ok:false},404);
+           const webhook=path==='/webhook-test';
+           const secret=webhook?process.env.FI_TEST_WEBHOOK_SECRET:process.env.FI_TEST_AUTH;
+           const a=Buffer.from(req.headers.get(webhook?'x-telegram-bot-api-secret-token':'authorization')||''),b=Buffer.from(webhook?(secret||''):'Bearer '+(secret||''));
+           if(!secret||a.length!==b.length||!timingSafeEqual(a,b))return reply({ok:false},401);
+           if(process.env.NEON_BRANCH_ID!=='br-frosty-bar-bhvdo1yn'||!process.env.DATABASE_URL||!process.env.FI_TEST_TOKEN)return reply({ok:false,stage:'configuration'},503);
+           if(path==='/organizer-qa'){
+           try{
+            const org=await orgInstance();
+            // One test notification, with real Telegram receipt and per-task deduplication.
+            const day=moscow().day;const at=new Date(day+'T06:30:00Z');
+            const first=await org.tick(orgApi,at);
+            const second=await org.tick(orgApi,at);
+            const ok=first.eligible>=2&&first.uncertain===0&&second.sent===0&&second.uncertain===0&&second.skipped===first.eligible;
+            return reply({ok,mode:'ORGANIZER_QA_ONLY',first,second},ok?200:409);
+           }catch{return reply({ok:false,stage:'organizer-qa'},503);}
+          }
+          
+          if(path==='/concurrency-qa'){
+             // Two independent sessions, rollback-only fixture. No Telegram call.
+             const a=new pg.Client({connectionString:process.env.DATABASE_URL}),b=new pg.Client({connectionString:process.env.DATABASE_URL});
+             let pending=null;
+             try{
+               await Promise.all([a.connect(),b.connect()]);
+               await a.query('BEGIN');
+               await a.query("SET LOCAL statement_timeout='15s'");
+               await b.query("SET statement_timeout='15s'");
+               await a.query('SELECT pg_advisory_xact_lock($1::bigint)',[chat]);
+               const r=(await a.query("SELECT publication_id,channel_id,sha256_hex,caption,cover_ref,drive_id,version,state,attempts,message_id,sent_at,telegram_file_id FROM fi_publication.fi013_photo_e2e WHERE publication_id='TEST-FI-20261215-E2E-PHOTO-V01'")).rows[0];
+               if(!r||r.state!=='sent'||r.attempts!==1||String(r.message_id)!=='5')throw Error('fixture');
+               const args=[r.publication_id,chat,r.sha256_hex,r.caption,r.cover_ref,r.drive_id,r.version],sql='SELECT count(*)::int AS n FROM fi_publication.fi013_photo_claim_guarded($1,$2,$3,$4,$5,$6,$7)';
+               await a.query("UPDATE fi_publication.manual_reservations SET status='cancelled' WHERE channel=$1 AND reservation_id>=800000000000 AND reservation_id<1200000000000 AND status IN ('reserved','published','conflict') AND now()>=slot_at AND now()<slot_at+interval '10 minutes'",[String(chat)]);
+               await a.query("UPDATE fi_publication.fi013_photo_e2e SET state='ready',attempts=0,message_id=NULL,sent_at=NULL,telegram_file_id=NULL,observed_at=now() WHERE publication_id=$1",[r.publication_id]);
+               const first=(await a.query(sql,args)).rows[0].n;
+               // B must actually wait on the same lock, rather than merely finish later.
+               const pid=(await b.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+               let done=false;
+               pending=b.query(sql,args).then(q=>{done=true;return q.rows[0].n},e=>{done=true;throw e});
+               let blocked=false;
+               for(let i=0;i<40&&!done;i++){
+                 const wait=await a.query("SELECT wait_event_type FROM pg_stat_activity WHERE pid=$1",[pid]);
+                 if(wait.rows[0]?.wait_event_type==='Lock'){blocked=true;break;}
+                 await new Promise(resolve=>setTimeout(resolve,50));
+               }
+               await a.query('ROLLBACK');
+               const second=await pending;pending=null;
+               const saved=(await b.query("SELECT state,attempts,message_id,sent_at,telegram_file_id FROM fi_publication.fi013_photo_e2e WHERE publication_id=$1",[r.publication_id])).rows[0];
+               const preserved=saved.state==='sent'&&saved.attempts===1&&String(saved.message_id)==='5'&&String(saved.sent_at)===String(r.sent_at)&&saved.telegram_file_id===r.telegram_file_id;
+               const result={first_claim:first,second_claim:second,lock_wait_observed:blocked,receipt_preserved:preserved,rollback_fixture:true};
+               return reply({ok:first===1&&second===0&&blocked&&preserved,...result},first===1&&second===0&&blocked&&preserved?200:409);
+             }catch{return reply({ok:false,stage:'concurrency-qa'},503);}
+             finally{try{await a.query('ROLLBACK')}catch{};if(pending){try{await pending}catch{}};await Promise.allSettled([a.end(),b.end()]);}
+           }
+           if(path==='/webhook-test'||path==='/manual-gate-test'){
+             try{
+               const raw=await req.text();
+               if(Buffer.byteLength(raw)>65536)return reply({ok:false,stage:'size'},413);
+               let u;try{u=JSON.parse(raw);}catch{return reply({ok:false,stage:'json'},400);}
+               if(path==='/manual-gate-test'){
+                 if(typeof u.slot!=='string'||!Number.isFinite(Date.parse(u.slot))||typeof u.caption!=='string')return reply({ok:false},400);
+                 const q=await pool.query('SELECT fi_publication.fi013_manual_gate($1::timestamptz,$2) AS result',[u.slot,u.caption]);
+                 return reply({ok:true,result:q.rows[0].result});
+               }
+               if(!u||!Number.isSafeInteger(u.update_id)||u.update_id<0)return reply({ok:false,stage:'update'},400);
+               // Preserve the FI-013 webhook: only organizer-specific updates are intercepted.
+                         if(u.message?.chat?.type==='private'&&typeof u.message.text==='string'&&/^\/start(?:@[A-Za-z0-9_]+)?(?:\s|$)/.test(u.message.text))return reply({ok:true,result:'test-start-ack'});
+               const isOrganizer=(typeof u.message?.text==='string'&&/^\/(tasks|organizer)(?:@[A-Za-z0-9_]+)?(?:\s|$)/.test(u.message.text))||(typeof u.callback_query?.data==='string'&&u.callback_query.data.startsWith('org:'));
+                         if(isOrganizer){
+                           try{const org=await orgInstance();await org.handle(u,orgApi);return reply({ok:true,result:'organizer-handled'});}
+                           catch{return reply({ok:false,stage:'organizer-update'},503);}
+                         }
+               const kinds=['channel_post','edited_channel_post','message'].filter(k=>u[k]!=null);
+               if(kinds.length!==1)return reply({ok:false,stage:'type'},400);
+               const kind=kinds[0],m=u[kind];
+               if(kind==='message'){
+                 if(m.chat?.type!=='private'||m.chat.id!==900000013||m.from?.id!==900000013||m.from.is_bot!==false)return reply({ok:false,stage:'actor'},403);
+                 if(typeof m.text!=='string')return reply({ok:false,stage:'command'},400);
+                 const parts=m.text.trim().split(/\s+/), cmd=parts[0];
+                 if(!['/hold','/resume','/reserve'].includes(cmd))return reply({ok:false,stage:'command'},400);
+                 if(cmd==='/reserve'?(parts.length!==3||!Number.isFinite(Date.parse(parts[1]))||!(/^[0-9a-f]{64}$/.test(parts[2]))):parts.length!==1)return reply({ok:false,stage:'command'},400);
+                 const q=await pool.query('SELECT fi_publication.fi013_manual_control($1,$2,$3,$4::timestamptz,$5) AS result',[cmd.slice(1),m.from.id,u.update_id,cmd==='/reserve'?parts[1]:null,cmd==='/reserve'?parts[2]:null]);
+                 const result=q.rows[0].result;
+                 return reply({ok:['held','resumed','reserved','duplicate'].includes(result),result},['held','resumed','reserved','duplicate'].includes(result)?200:409);
+               }
+               if(m.chat?.id!==chat||m.chat.type!=='channel')return reply({ok:false,stage:'channel'},403);
+               if(!Number.isSafeInteger(m.message_id)||m.message_id<=0||!Number.isSafeInteger(m.date)||m.date<=0)return reply({ok:false,stage:'message'},400);
+               const caption=m.caption??m.text??'';
+               if(typeof caption!=='string'||caption.length>4096)return reply({ok:false,stage:'caption'},400);
+               const media=Array.isArray(m.photo)?m.photo.map(p=>p.file_unique_id):[];
+               if(media.some(x=>typeof x!=='string'||x.length>256))return reply({ok:false,stage:'media'},400);
+               const hash=createHash('sha256').update(caption).digest('hex');
+               const q=await pool.query('SELECT fi_publication.fi013_manual_event($1,$2,$3,$4,to_timestamp($5),$6,$7::jsonb,$8) AS result',[u.update_id,chat,m.message_id,kind,m.date,hash,JSON.stringify(media),m.media_group_id??null]);
+               const result=q.rows[0].result;
+               return reply({ok:['recorded','duplicate'].includes(result),result},['recorded','duplicate'].includes(result)?200:409);
+             }catch{return reply({ok:false,stage:'webhook-storage'},503);}
+           }
+           if(path==='/pcc-check'||path==='/pcc-qa'||path==='/photo-e2e'){
+             try{
+               // QA is authenticated, confined to this branch, and never invokes Telegram.
+               let qa=null;
+               if(path==='/pcc-qa'){
+                 let body;
+                 try{body=await req.json();}catch{return reply({ok:false,stage:'qa-input'},400);}
+                 qa=body?.case;
+                 if(!['wrong-version','wrong-ref','duplicate-id','missing-file','wrong-size','wrong-hash','changed-bytes','invalid-png','truncated-bytes','missing-registry'].includes(qa))return reply({ok:false,stage:'qa-input'},400);
+               }
+               const g=JSON.parse(process.env.FI_PCC_GOOGLE_READONLY_JSON||'');
+               if(g.type!=='service_account'||g.client_email!=='fi-pcc-reader@fabrika-iskov.iam.gserviceaccount.com'||!g.private_key)throw Error('credential');
+               const now=Math.floor(Date.now()/1000);
+               const enc=o=>Buffer.from(JSON.stringify(o)).toString('base64url');
+               const claims=enc({alg:'RS256',typ:'JWT'})+'.'+enc({iss:g.client_email,scope:'https://www.googleapis.com/auth/spreadsheets.readonly https://www.googleapis.com/auth/drive.readonly',aud:'https://oauth2.googleapis.com/token',iat:now,exp:now+300});
+               const jwt=claims+'.'+createSign('RSA-SHA256').update(claims).sign(g.private_key).toString('base64url');
+               const token=await fetch('https://oauth2.googleapis.com/token',{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({grant_type:'urn:ietf:params:oauth:grant-type:jwt-bearer',assertion:jwt}),redirect:'error',signal:AbortSignal.timeout(20000)});
+               if(!token.ok)return reply({ok:false,stage:'google-auth',http_status:token.status},502);
+               const t=await token.json();
+               if(typeof t.access_token!=='string')throw Error('token');
+               const folder='1cKbSIAdg55D8OgFRV-yYmtRwduFekxBR';
+               const dh={authorization:'Bearer '+t.access_token};
+               const meta=await fetch('https://www.googleapis.com/drive/v3/files/'+folder+'?fields=id,mimeType,trashed',{headers:dh,redirect:'error',signal:AbortSignal.timeout(20000)});
+               if(!meta.ok)return reply({ok:false,stage:'drive-folder',http_status:meta.status},502);
+               const md=await meta.json();
+               if(md.id!==folder||md.mimeType!=='application/vnd.google-apps.folder'||md.trashed)throw Error('folder guard');
+               const params=new URLSearchParams({q:"'"+folder+"' in parents and trashed = false",fields:'nextPageToken,files(id,mimeType,size)',pageSize:'100'});
+               const listing=await fetch('https://www.googleapis.com/drive/v3/files?'+params,{headers:dh,redirect:'error',signal:AbortSignal.timeout(20000)});
+               if(!listing.ok)return reply({ok:false,stage:'drive-list',http_status:listing.status},502);
+               const listed=await listing.json();
+               if(!Array.isArray(listed.files))throw Error('drive response');
+               const media_count=listed.files.filter(x=>x.mimeType==='image/png'||x.mimeType==='image/jpeg').length;
+               const observed=new Date().toISOString();
+               const sr=await fetch('https://sheets.googleapis.com/v4/spreadsheets/17XQbYdECBSweXEZJRZMAAV08QyHEv10m77zx3CJOQOs/values/APPROVALS%21A1%3AR1000?valueRenderOption=FORMATTED_VALUE',{headers:{authorization:'Bearer '+t.access_token},redirect:'error',signal:AbortSignal.timeout(20000)});
+               if(!sr.ok)return reply({ok:false,stage:'sheets-read',http_status:sr.status},502);
+               const rows=(await sr.json()).values;
+               const header=['ID','Материал','Версия','Площадка','Дата и время МСК','Решение','Дата решения','Подтверждение','Ссылка публикации','Полный текст','Устойчивая ссылка на обложку','Юридическая проверка','Согласованный текст (копия J)','Согласованная обложка (копия K)','Согласованная версия (копия C)','Согласованный слот (копия E)','Telegram message_id','Фактическое время отправки'];
+               if(!Array.isArray(rows)||JSON.stringify(rows[0])!==JSON.stringify(header))throw Error('schema');
+               if(path==='/photo-e2e'){
+                 const id='TEST-FI-20261215-E2E-PHOTO-V01', version='V01';
+                 const driveId='1KgNgnMivqVzGGCiqNtHnKok5NNQtH3Y2', size=55586;
+                 const expected='afb560d21093a9e78ac622bf9036ed8bc91c3f72f2839d72a72205c705695078';
+                 const ref='https://drive.google.com/file/d/'+driveId+'/view';
+                 const slot='2026-12-15 TEST МСК';
+                 const caption='FI-013 — ТЕХНИЧЕСКИЙ ТЕСТ sendPhoto V01. Только закрытый тестовый канал. Не юридическая публикация; не публиковать в @fabrikaiskov.';
+                 const matches=rows.slice(1).filter(r=>r[0]===id);
+                 const a=matches[0];
+                 if(matches.length!==1||a[2]!==version||a[3]!=='TEST'||a[4]!==slot||a[5]!=='TEST_ONLY'||!a[6]||!a[7]?.startsWith('TEST_ONLY:')||a[8]||a[9]!==caption||a[10]!==ref||a[11]!=='TEST_ONLY'||a[12]!==caption||a[13]!==ref||a[14]!==version||a[15]!==slot||a[16]||a[17])return reply({ok:false,stage:'test-pcc'},409);
+                 if(listed.nextPageToken||!listed.files.some(x=>x.id===driveId&&x.mimeType==='image/png'&&Number(x.size)===size))return reply({ok:false,stage:'test-media-metadata'},409);
+                 const raw=await fetch('https://www.googleapis.com/drive/v3/files/'+driveId+'?alt=media',{headers:dh,redirect:'error',signal:AbortSignal.timeout(30000)});
+                 if(!raw.ok)return reply({ok:false,stage:'test-media-download'},502);
+                 const reader=raw.body.getReader(), chunks=[];let total=0;
+                 while(true){const {done,value}=await reader.read();if(done)break;total+=value.byteLength;if(total>size){await reader.cancel();return reply({ok:false,stage:'test-media-size'},409);}chunks.push(Buffer.from(value));}
+                 const photo=Buffer.concat(chunks,total);
+                 if(photo.length!==size||photo.subarray(0,8).toString('hex')!=='89504e470d0a1a0a'||createHash('sha256').update(photo).digest('hex')!==expected)return reply({ok:false,stage:'test-media-hash'},409);
+                 const tg=async(method,body)=>{
+                   const form=body instanceof FormData;
+                   const r=await fetch('https://api.telegram.org/bot'+process.env.FI_TEST_TOKEN+'/'+method,{method:'POST',headers:form?{}:{'content-type':'application/json'},body:form?body:JSON.stringify(body),redirect:'error',signal:AbortSignal.timeout(20000)});
+                   const j=await r.json();if(!r.ok||!j.ok)throw Error('telegram');return j.result;
+                 };
+                 const bot=await tg('getMe',{});
+                 if(!bot.is_bot||bot.username.toLowerCase()!=='fabrika iskov testbot'.replaceAll(' ',''))return reply({ok:false,stage:'test-bot'},409);
+                 const c=await tg('getChat',{chat_id:chat});
+                 if(c.id!==chat||c.type!=='channel'||c.username||c.active_usernames?.length)return reply({ok:false,stage:'test-channel'},409);
+                 const m=await tg('getChatMember',{chat_id:chat,user_id:bot.id});
+                 if(m.status!=='administrator'||!m.can_post_messages)return reply({ok:false,stage:'test-permissions'},409);
+                 await pool.query("INSERT INTO fi_publication.fi013_photo_e2e(publication_id,version,channel_id,caption,cover_ref,drive_id,sha256_hex,photo,observed_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING",[id,version,chat,caption,ref,driveId,expected,photo,observed]);
+                 const read=async()=> (await pool.query("SELECT state,attempts,message_id,sent_at,telegram_file_id,version,channel_id,caption,cover_ref,drive_id,sha256_hex,octet_length(photo) AS bytes,encode(sha256(photo),'hex') AS actual FROM fi_publication.fi013_photo_e2e WHERE publication_id=$1",[id])).rows[0];
+                 const valid=r=>r&&r.version===version&&String(r.channel_id)===String(chat)&&r.caption===caption&&r.cover_ref===ref&&r.drive_id===driveId&&r.sha256_hex===expected&&r.actual===expected&&r.bytes===size;
+                 let existing=await read();
+                 if(!valid(existing))return reply({ok:false,stage:'test-storage-conflict'},409);
+                 const receipt=(r,duplicate)=>reply({ok:true,state:'sent',publication_id:id,message_id:String(r.message_id),sent_at:r.sent_at,attempts:r.attempts,duplicate_blocked:duplicate,photo_verified:true,receipt_saved:true});
+                 if(existing.state==='sent'&&existing.attempts===1&&existing.message_id&&existing.telegram_file_id&&existing.sent_at)return receipt(existing,true);
+                 if(!['staged','ready'].includes(existing.state)||existing.attempts!==0)return reply({ok:false,stage:'test-no-retry',state:existing.state},409);
+                 await pool.query("UPDATE fi_publication.fi013_photo_e2e SET state='ready',observed_at=$2 WHERE publication_id=$1 AND state IN ('staged','ready') AND attempts=0",[id,observed]);
+                 const claim=await pool.query("SELECT photo FROM fi_publication.fi013_photo_claim_guarded($1,$2,$3,$4,$5,$6,$7)",[id,chat,expected,caption,ref,driveId,version]);
+                 if(claim.rowCount!==1){existing=await read();if(valid(existing)&&existing.state==='sent'&&existing.attempts===1&&existing.message_id&&existing.telegram_file_id&&existing.sent_at)return receipt(existing,true);return reply({ok:false,stage:'test-claim-blocked'},409);}
+                 try{
+                   const data=new FormData();data.append('chat_id',String(chat));data.append('caption',caption);data.append('photo',new Blob([claim.rows[0].photo],{type:'image/png'}),'fi013-qa.png');
+                   const msg=await tg('sendPhoto',data);
+                   if(msg.chat?.id!==chat||!Number.isSafeInteger(msg.message_id)||msg.message_id<=0||msg.caption!==caption||!Array.isArray(msg.photo)||!msg.photo.length||!msg.photo.at(-1)?.file_id||!Number.isSafeInteger(msg.date)||msg.date<=0)throw Error('receipt');
+                   const saved=await pool.query("UPDATE fi_publication.fi013_photo_e2e SET state='sent',message_id=$2,sent_at=to_timestamp($3),telegram_file_id=$4 WHERE publication_id=$1 AND state='sending' AND attempts=1",[id,msg.message_id,msg.date,msg.photo.at(-1).file_id]);
+                   if(saved.rowCount!==1)throw Error('receipt-storage');
+                   existing=await read();if(!valid(existing)||existing.state!=='sent'||String(existing.message_id)!==String(msg.message_id)||existing.attempts!==1||!existing.telegram_file_id||!existing.sent_at)throw Error('receipt-readback');
+                   return receipt(existing,false);
+                 }catch{
+                   try{await pool.query("UPDATE fi_publication.fi013_photo_e2e SET state='uncertain' WHERE publication_id=$1 AND state='sending'",[id]);}catch{}
+                   return reply({ok:false,stage:'test-send-or-receipt',retry_safe:false},503);
+                 }
+               }
+               const counts=new Map();
+               for(const row of rows.slice(1))if(row[0])counts.set(row[0],(counts.get(row[0])||0)+1);
+               // Registry is independently populated from original bytes; never trust a hash from Drive alone.
+          const registered=await pool.query('SELECT publication_id,version,cover_ref,drive_id,bytes,sha256_hex FROM fi_publication.fi013_media_registry ORDER BY publication_id,version');
+               let fixtures=registered.rows.filter(r=>rows.slice(1).some(a=>a[0]===r.publication_id&&a[2]===r.version)).map(r=>[r.publication_id,r.version,r.cover_ref,r.drive_id,r.bytes,r.sha256_hex]);
+               if(!fixtures.length||listed.nextPageToken)return reply({ok:false,stage:'media-registry-or-listing'},409);
+               let qaTarget=null;
+               if(qa){
+                 // Change only request-local copies. Never mutate PCC, Drive, registry, queue or saved bytes.
+                 const target=[...fixtures[0]];
+                 qaTarget=target[0];
+                 fixtures=[target];
+                 if(qa==='wrong-version')target[1]=target[1]+'99';
+                 if(qa==='wrong-ref')target[2]+=':qa-invalid';
+                 if(qa==='duplicate-id')rows.push([...rows.slice(1).find(r=>r[0]===qaTarget&&r[2]===target[1])]);
+                 if(qa==='missing-file')listed.files=listed.files.filter(x=>x.id!==target[3]);
+                 if(qa==='wrong-size')target[4]=Number(target[4])+1;
+                 if(qa==='wrong-hash')target[5]=(target[5][0]==='0'?'1':'0')+target[5].slice(1);
+                 if(qa==='missing-registry')fixtures=[];
+               }
+          let media_verified=0;
+               for(const [id,version,ref,driveId,size,expected] of fixtures){
+                 const matches=rows.slice(1).filter(x=>x[0]===id);
+                 if(matches.length!==1||matches[0][2]!==version||matches[0][10]!==ref)return reply({ok:false,stage:'media-pcc-mismatch'},409);
+                 const entry=listed.files.find(x=>x.id===driveId);
+                 if(!entry||entry.mimeType!=='image/png'||Number(entry.size)!==size||size>10000000)return reply({ok:false,stage:'media-metadata'},409);
+                 const raw=await fetch('https://www.googleapis.com/drive/v3/files/'+driveId+'?alt=media',{headers:dh,redirect:'error',signal:AbortSignal.timeout(30000)});
+                 if(!raw.ok)return reply({ok:false,stage:'media-download',http_status:raw.status},502);
+                 const reader=raw.body.getReader();
+                 const chunks=[];let total=0;
+                 while(true){const {done,value}=await reader.read();if(done)break;total+=value.byteLength;if(total>size){await reader.cancel();return reply({ok:false,stage:'media-size'},409);}chunks.push(Buffer.from(value));}
+                 let photo=Buffer.concat(chunks,total);
+                 if(qa==='changed-bytes')photo[photo.length-1]^=1;
+                 if(qa==='invalid-png')photo[0]^=1;
+                 if(qa==='truncated-bytes')photo=photo.subarray(0,photo.length-1);
+                 if(total!==size||photo.length!==size)return reply({ok:false,stage:'media-size'},409);
+                 if(photo.subarray(0,8).toString('hex')!=='89504e470d0a1a0a')return reply({ok:false,stage:'media-signature'},409);
+                 if(createHash('sha256').update(photo).digest('hex')!==expected)return reply({ok:false,stage:'media-hash'},409);
+                 // Every negative media scenario must be rejected before persistence.
+                 if(qa)return reply({ok:false,stage:'qa-unexpected-pass'},500);
+                 await pool.query('INSERT INTO fi_publication.fi013_cover_test(publication_id,version,cover_ref,sha256_hex,photo) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING',[id,version,ref,expected,photo]);
+                 const saved=await pool.query("SELECT octet_length(photo) AS bytes,sha256_hex,encode(sha256(photo),'hex') AS actual FROM fi_publication.fi013_cover_test WHERE publication_id=$1 AND version=$2 AND cover_ref=$3",[id,version,ref]);
+                 if(saved.rows.length!==1||saved.rows[0].bytes!==size||saved.rows[0].sha256_hex!==expected||saved.rows[0].actual!==expected)return reply({ok:false,stage:'media-storage'},409);
+                 media_verified++;
+               }
+               let checked=0,eligible=0,blocked=0;
+               const reasons={};let qaTargetErrors=null;
+               for(const row of rows.slice(1)){
+                 if(row[3]!=='Telegram')continue;
+                 checked++;
+                 const a=Array.from({length:18},(_,i)=>row[i]??'');
+                 const q=await pool.query('SELECT fi_publication.fi013_pcc_check($1::jsonb,$2::timestamptz,now()) AS errors',[JSON.stringify(a),observed]);
+                 const errors=q.rows[0].errors;
+                 if(counts.get(a[0])!==1)errors.push('DUPLICATE_ID');
+                 if(!a[6])errors.push('APPROVAL_DATE');
+                 if(!fixtures.some(f=>f[0]===a[0]&&f[1]===a[2]&&f[2]===a[10]))errors.push('MEDIA_NOT_REGISTERED');
+                 if(qa&&a[0]===qaTarget)qaTargetErrors=[...errors];
+                 if(errors.length){blocked++;for(const e of new Set(errors))reasons[e]=(reasons[e]||0)+1;}else eligible++;
+               }
+               if(qa){
+                 if(qa!=='missing-registry'||!qaTargetErrors?.includes('MEDIA_NOT_REGISTERED'))return reply({ok:false,stage:'qa-unexpected-pass'},500);
+                 return reply({ok:false,stage:'media-not-registered',send_enabled:false},409);
+               }
+               return reply({ok:true,mode:'PCC_DRY_RUN',checked,eligible_metadata:eligible,blocked,reasons,send_enabled:false,cover_bytes_verified:media_verified>0&&media_verified===fixtures.length,media_verified,drive_folder_ok:true,media_count,listing_truncated:!!listed.nextPageToken});
+             }catch{return reply({ok:false,stage:'pcc-validation'},503);}
+           }
+           let stage='identity';
+           try{
+           const tg=async(method,body)=>{const r=await fetch('https://api.telegram.org/bot'+process.env.FI_TEST_TOKEN+'/'+method,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(15000),redirect:'error'});const j=await r.json();if(!r.ok||!j.ok)throw Error('telegram');return j.result};
+           const bot=await tg('getMe',{});
+           if(!bot.is_bot||bot.username.toLowerCase()!=='fabrika iskov testbot'.replaceAll(' ',''))return reply({ok:false,stage},409);
+           stage='channel';const c=await tg('getChat',{chat_id:chat});
+           if(c.id!==chat||c.type!=='channel'||c.username||c.active_usernames?.length)return reply({ok:false,stage},409);
+           const m=await tg('getChatMember',{chat_id:chat,user_id:bot.id});
+           if(m.status!=='administrator'||!m.can_post_messages)return reply({ok:false,stage:'permissions'},409);
+           const id='FI013-E2E-20261215-V01';
+           const caption='FI-013 — сквозной тест очереди V01. Тестовый материал, не юридическая публикация.';
+           stage='fixture';
+           // Explicit manual workflow dispatch authorizes this exact synthetic fixture only.
+           await pool.query("INSERT INTO fi_publication.fi013_test_queue(publication_id,channel_id,slot_at,caption,approved,legal_allowed,snapshot_caption,checked_at,state) VALUES($1,$2,now(),$3,true,true,$3,now(),'ready') ON CONFLICT DO NOTHING",[id,chat,caption]);
+           stage='claim';
+           const claim=await pool.query("SELECT fi_publication.fi013_test_claim($1) AS claimed",[id]);
+           if(!claim.rows[0].claimed){
+             const existing=await pool.query("SELECT state,message_id FROM fi_publication.fi013_test_queue WHERE publication_id=$1",[id]);
+             const row=existing.rows[0];
+             return reply({ok:row?.state==='sent',duplicate_blocked:true,...row},row?.state==='sent'?200:409);
+           }
+           try{
+             stage='send';
+             const msg=await tg('sendMessage',{chat_id:chat,text:caption});
+             if(msg.chat.id!==chat||!Number.isSafeInteger(msg.message_id)||msg.message_id<=0)throw Error('invalid receipt');
+             stage='receipt';
+             const saved=await pool.query("SELECT fi_publication.fi013_test_finish($1,$2,false) AS saved",[id,msg.message_id]);
+             if(!saved.rows[0].saved)throw Error('receipt');
+             return reply({ok:true,state:'sent',message_id:String(msg.message_id),publication_id:id});
+           }catch{
+             try{await pool.query("SELECT fi_publication.fi013_test_finish($1,NULL,true)",[id]);}catch{}
+             return reply({ok:false,stage,retry_safe:false},503);
+           }
+           }catch{return reply({ok:false,stage,retry_safe:false},503)}
+          }};
+          JS
+          printf '%s' 'aW1wb3J0IHsgY3JlYXRlU2lnbiwgY3JlYXRlSGFzaCB9IGZyb20gJ25vZGU6Y3J5cHRvJzsKY29uc3QgSEVBRD1bJ0lEJywn0JTQsNGC0LAnLCfQl9Cw0LTQsNGH0LAnLCfQp9Cw0YInLCfQn9GA0LjQvtGA0LjRgtC10YInLCfQodGC0LDRgtGD0YEnLCfQodC70LXQtNGD0Y7RidC10LUg0LTQtdC50YHRgtCy0LjQtSddOwpjb25zdCBEQVRFX0hFQUQ9J9Ce0YDQs9Cw0L3QsNC50LfQtdGAOiDQtNCw0YLQsCc7CmNvbnN0IGNsb3NlZD1uZXcgU2V0KFsn0LLRi9C/0L7Qu9C90LXQvdC+Jywn0LfQsNCy0LXRgNGI0LXQvdC+Jywn0LfQsNC60YDRi9GC0L4nLCfQvtGC0LzQtdC90LXQvdC+Jywn0LDRgNGF0LjQsiddKTsKY29uc3QgdGFza0lkPS9eRkktXGR7Myx9JC87CmNvbnN0IG5vcm09cz0+U3RyaW5nKHM/PycnKS50cmltKCk7CmNvbnN0IGRhdGVSRT0vXlxkezR9LVxkezJ9LVxkezJ9JC87CmV4cG9ydCBjb25zdCBzY2hlZHVsZT1PYmplY3QuZnJlZXplKHsnMDk6MzAnOidtb3JuaW5nJywnMTQ6MDAnOidhZnRlcm5vb24nLCcxOTowMCc6J2V2ZW5pbmcnfSk7CmV4cG9ydCBmdW5jdGlvbiBtb3Njb3cobm93PW5ldyBEYXRlKCkpIHsgY29uc3QgcD1PYmplY3QuZnJvbUVudHJpZXMobmV3IEludGwuRGF0ZVRpbWVGb3JtYXQoJ2VuLUdCJyx7dGltZVpvbmU6J0V1cm9wZS9Nb3Njb3cnLHllYXI6J251bWVyaWMnLG1vbnRoOicyLWRpZ2l0JyxkYXk6JzItZGlnaXQnLGhvdXI6JzItZGlnaXQnLG1pbnV0ZTonMi1kaWdpdCcsaG91ckN5Y2xlOidoMjMnfSkuZm9ybWF0VG9QYXJ0cyhub3cpLm1hcCh4PT5beC50eXBlLHgudmFsdWVdKSk7cmV0dXJuIHtkYXk6YCR7cC55ZWFyfS0ke3AubW9udGh9LSR7cC5kYXl9YCx0aW1lOmAke3AuaG91cn06JHtwLm1pbnV0ZX1gfTsgfQpleHBvcnQgZnVuY3Rpb24gdG9tb3Jyb3coZGF5KXtyZXR1cm4gbmV3IERhdGUoRGF0ZS5wYXJzZShkYXkrJ1QwMDowMDowMFonKSs4NjQwMDAwMCkudG9JU09TdHJpbmcoKS5zbGljZSgwLDEwKX0KZXhwb3J0IGZ1bmN0aW9uIHBhcnNlVGFza3Mocm93cyl7aWYoIUFycmF5LmlzQXJyYXkocm93cyl8fEhFQUQuc29tZSgoaCxpKT0+cm93c1swXT8uW2ldIT09aCl8fHJvd3NbMF0/Lls3XSE9PURBVEVfSEVBRCl0aHJvdyBFcnJvcignUENDX1NDSEVNQV9NSVNNQVRDSCcpO2NvbnN0IHNlZW49bmV3IFNldCgpO3JldHVybiByb3dzLnNsaWNlKDEpLmZsYXRNYXAoKHIsaSk9Pntjb25zdCBpZD1ub3JtKHJbMF0pO2lmKCFpZClyZXR1cm4gW107aWYoIXRhc2tJZC50ZXN0KGlkKXx8c2Vlbi5oYXMoaWQpKXRocm93IEVycm9yKCdQQ0NfSURfSU5WQUxJRF9PUl9EVVBMSUNBVEUnKTtzZWVuLmFkZChpZCk7Y29uc3QgZHVlPW5vcm0ocls3XSk7aWYoZHVlJiYoIWRhdGVSRS50ZXN0KGR1ZSl8fE51bWJlci5pc05hTihEYXRlLnBhcnNlKGR1ZSkpfHxuZXcgRGF0ZShkdWUpLnRvSVNPU3RyaW5nKCkuc2xpY2UoMCwxMCkhPT1kdWUpKXRocm93IEVycm9yKCdQQ0NfREFURV9JTlZBTElEJyk7Y29uc3Qgc3RhdHVzPW5vcm0ocls1XSk7aWYoIXN0YXR1c3x8IW5vcm0oclsyXSl8fCEvXlBbMC0zXSQvLnRlc3Qobm9ybShyWzRdKSkpdGhyb3cgRXJyb3IoJ1BDQ19UQVNLX0lOVkFMSUQnKTtyZXR1cm4gW3tpZCxyb3c6aSsyLHRpdGxlOm5vcm0oclsyXSksdGVhbTpub3JtKHJbM10pLHByaW9yaXR5Om5vcm0ocls0XSksc3RhdHVzLG5leHQ6bm9ybShyWzZdKSxkdWUsY2xvc2VkOmNsb3NlZC5oYXMoc3RhdHVzLnRvTG93ZXJDYXNlKCkpLGZpbmdlcnByaW50OmNyZWF0ZUhhc2goJ3NoYTI1NicpLnVwZGF0ZShKU09OLnN0cmluZ2lmeShyLnNsaWNlKDAsOCkubWFwKG5vcm0pKSkuZGlnZXN0KCdoZXgnKX1dO30pO30KZXhwb3J0IGZ1bmN0aW9uIHNlbGVjdFRhc2tzKHRhc2tzLGRheSl7cmV0dXJuIHRhc2tzLmZpbHRlcih0PT4hdC5jbG9zZWQmJighdC5kdWV8fHQuZHVlPD1kYXkpKS5zb3J0KChhLGIpPT5hLnByaW9yaXR5LmxvY2FsZUNvbXBhcmUoYi5wcmlvcml0eSl8fGEuaWQubG9jYWxlQ29tcGFyZShiLmlkKSk7fQpjb25zdCBzaG9ydD0ocyxuKT0+U3RyaW5nKHMpLnNsaWNlKDAsbik7CmV4cG9ydCBmdW5jdGlvbiBidXR0b25zKHQpe3JldHVybiB7aW5saW5lX2tleWJvYXJkOltbe3RleHQ6J+KchSDQk9C+0YLQvtCy0L4nLGNhbGxiYWNrX2RhdGE6YG9yZzpkb25lOiR7dC5pZH1gfSx7dGV4dDon8J+ThSDQn9C10YDQtdC90LXRgdGC0LgnLGNhbGxiYWNrX2RhdGE6YG9yZzpkZWZlcjoke3QuaWR9YH1dLFt7dGV4dDon8J+TiyDQn9C+0LTRgNC+0LHQvdC10LUnLGNhbGxiYWNrX2RhdGE6YG9yZzpkZXRhaWw6JHt0LmlkfWB9XV19fQpmdW5jdGlvbiBjYXJkKHQsc2xvdCl7cmV0dXJuIGAke3Nsb3Q9PT0nbW9ybmluZyc/J9Cj0YLRgNC10L3QvdC40Lkg0L/Qu9Cw0L0nOnNsb3Q9PT0nbWFudWFsJz8n0J7RgNCz0LDQvdCw0LnQt9C10YAnOifQndCw0L/QvtC80LjQvdCw0L3QuNC1J31cbiR7dC5wcmlvcml0eX0gwrcgJHt0LmlkfSDCtyAke3Nob3J0KHQudGl0bGUsMzUwKX1cbtCn0LDRgjogJHtzaG9ydCh0LnRlYW0sMTAwKX0gwrcgJHtzaG9ydCh0LnN0YXR1cywxMjApfVxu0KHQu9C10LTRg9GO0YnQuNC5INGI0LDQszogJHtzaG9ydCh0Lm5leHQsMTAwMCl9YDt9Ci8vIE93bmVyIGlkZW50aXR5IGlzIGhlbGQgaW4gdGhlIHJlc3RyaWN0ZWQgdGVzdCBkYXRhYmFzZSwgbmV2ZXIgaW4gdGhlIHB1YmxpYyBzb3VyY2UuCmV4cG9ydCBhc3luYyBmdW5jdGlvbiByZXNvbHZlT3duZXJJZChwb29sLCBleHBlY3RlZCkgewogY29uc3Qgcj1hd2FpdCBwb29sLnF1ZXJ5KCdTRUxFQ1Qgb3duZXJfaWQgRlJPTSBmaV9vcmdhbml6ZXIub3duZXJfY29uZmlnIFdIRVJFIHNpbmdsZXRvbj10cnVlJyk7CiBpZihyLnJvd3MubGVuZ3RoIT09MSl0aHJvdyBFcnJvcignT1JHQU5JWkVSX09XTkVSX05PVF9DT05GSUdVUkVEJyk7CiBjb25zdCBpZD1OdW1iZXIoci5yb3dzWzBdLm93bmVyX2lkKTsKIGlmKCFOdW1iZXIuaXNTYWZlSW50ZWdlcihpZCl8fGlkPD0wfHwgKGV4cGVjdGVkIT09dW5kZWZpbmVkICYmIGV4cGVjdGVkIT09JycgJiYgTnVtYmVyKGV4cGVjdGVkKSE9PWlkKSl0aHJvdyBFcnJvcignT1JHQU5JWkVSX09XTkVSX01JU01BVENIJyk7CiByZXR1cm4gaWQ7Cn0KZXhwb3J0IGZ1bmN0aW9uIGNyZWF0ZU9yZ2FuaXplcih7b3duZXJJZCwgZW5hYmxlZD1mYWxzZSwgcGNjLCBqb3VybmFsLCBub3c9KCk9Pm5ldyBEYXRlKCl9KSB7CiBjb25zdCB2YWxpZD1OdW1iZXIuaXNTYWZlSW50ZWdlcihvd25lcklkKSYmb3duZXJJZD4wOyBjb25zdCBhY3RpdmU9ZW5hYmxlZD09PXRydWUmJnZhbGlkOwogY29uc3QgcHJpdmF0ZU93bmVyPShmcm9tLGNoYXQpPT5hY3RpdmUmJmZyb20/LmlkPT09b3duZXJJZCYmY2hhdD8udHlwZT09PSdwcml2YXRlJyYmY2hhdC5pZD09PW93bmVySWQ7CiBhc3luYyBmdW5jdGlvbiBub3RpZnkoYXBpLHNsb3QsZGF5LG1hbnVhbD1mYWxzZSl7CiAgaWYoIWFjdGl2ZSlyZXR1cm4ge2Rpc2FibGVkOnRydWV9OwogIGNvbnN0IHRhc2tzPXNlbGVjdFRhc2tzKGF3YWl0IHBjYy5yZWFkKCksZGF5KTtsZXQgc2VudD0wLHNraXBwZWQ9MCx1bmNlcnRhaW49MCxwYWdlcz0wOwogIGlmKCF0YXNrcy5sZW5ndGgmJm1hbnVhbCl7YXdhaXQgYXBpLmNhbGwoJ3NlbmRNZXNzYWdlJyx7Y2hhdF9pZDpvd25lcklkLHRleHQ6J9Cd0LAg0YHQtdCz0L7QtNC90Y8g0L3QtdGCINC90LXQt9Cw0LLQtdGA0YjRkdC90L3Ri9GFINC30LDQtNCw0YcuJ30pO30KICBmb3IobGV0IG9mZnNldD0wO29mZnNldDx0YXNrcy5sZW5ndGg7b2Zmc2V0Kz00KXsKICAgY29uc3QgZnJlc2g9c2VsZWN0VGFza3MoYXdhaXQgcGNjLnJlYWQoKSxkYXkpO2NvbnN0IGJhdGNoPVtdOwogICBmb3IoY29uc3QgaXRlbSBvZiB0YXNrcy5zbGljZShvZmZzZXQsb2Zmc2V0KzQpKXtjb25zdCB0PWZyZXNoLmZpbmQoeD0+eC5pZD09PWl0ZW0uaWQpO2lmKCF0KWNvbnRpbnVlO2NvbnN0IGtleT1gJHtkYXl9OiR7c2xvdH06JHt0LmlkfWA7aWYoIW1hbnVhbCYmIWF3YWl0IGpvdXJuYWwucmVzZXJ2ZShrZXksdC5pZCxkYXksc2xvdCkpe3NraXBwZWQrKztjb250aW51ZTt9YmF0Y2gucHVzaCh7dCxrZXl9KTt9CiAgIGlmKCFiYXRjaC5sZW5ndGgpY29udGludWU7CiAgIGNvbnN0IGxhYmVsPXNsb3Q9PT0nbW9ybmluZyc/J9Cj0YLRgNC10L3QvdC40Lkg0L/Qu9Cw0L0nOnNsb3Q9PT0nbWFudWFsJz8n0J7RgNCz0LDQvdCw0LnQt9C10YAnOifQndCw0L/QvtC80LjQvdCw0L3QuNC1JzsKICAgY29uc3QgdGV4dD1sYWJlbCsnIMK3ICcrZGF5KycgwrcgJysob2Zmc2V0KzEpKyfigJMnKyhvZmZzZXQrYmF0Y2gubGVuZ3RoKSsnINC40LcgJyt0YXNrcy5sZW5ndGgrJ1xuXG4nK2JhdGNoLm1hcCgoe3R9KT0+YCR7dC5wcmlvcml0eX0gwrcgJHt0LmlkfSDCtyAke3Nob3J0KHQudGl0bGUsMjAwKX1cbiR7c2hvcnQodC5zdGF0dXMsNzApfSDCtyAke3Nob3J0KHQudGVhbSw3MCl9XG4ke3Nob3J0KHQubmV4dCwzNTApfWApLmpvaW4oJ1xuXG4nKTsKICAgY29uc3QgcmVwbHlfbWFya3VwPXtpbmxpbmVfa2V5Ym9hcmQ6YmF0Y2gubWFwKCh7dH0pPT5be3RleHQ6YOKchSAke3QuaWR9INCT0L7RgtC+0LLQvmAsY2FsbGJhY2tfZGF0YTpgb3JnOmRvbmU6JHt0LmlkfWB9LHt0ZXh0Oifwn5OFINCf0LXRgNC10L3QtdGB0YLQuCcsY2FsbGJhY2tfZGF0YTpgb3JnOmRlZmVyOiR7dC5pZH1gfSx7dGV4dDon0J/QvtC00YDQvtCx0L3QtdC1JyxjYWxsYmFja19kYXRhOmBvcmc6ZGV0YWlsOiR7dC5pZH1gfV0pfTsKICAgdHJ5e2NvbnN0IHJlc3VsdD1hd2FpdCBhcGkuY2FsbCgnc2VuZE1lc3NhZ2UnLHtjaGF0X2lkOm93bmVySWQsdGV4dCxyZXBseV9tYXJrdXB9KTtpZighTnVtYmVyLmlzU2FmZUludGVnZXIocmVzdWx0Py5tZXNzYWdlX2lkKXx8cmVzdWx0LmNoYXQ/LmlkIT09b3duZXJJZHx8cmVzdWx0LmNoYXQ/LnR5cGUhPT0ncHJpdmF0ZScpdGhyb3cgRXJyb3IoJ0JBRF9UR19SRUNFSVBUJyk7aWYoIW1hbnVhbClmb3IoY29uc3Qge2tleX0gb2YgYmF0Y2gpYXdhaXQgam91cm5hbC5maW5pc2goa2V5LCdzZW50JyxyZXN1bHQubWVzc2FnZV9pZCk7c2VudCs9YmF0Y2gubGVuZ3RoO3BhZ2VzKys7fQogICBjYXRjaHtpZighbWFudWFsKWZvcihjb25zdCB7a2V5fSBvZiBiYXRjaClhd2FpdCBqb3VybmFsLmZpbmlzaChrZXksJ3VuY2VydGFpbicsbnVsbCk7dW5jZXJ0YWluKz1iYXRjaC5sZW5ndGg7fQogIH0KICByZXR1cm4ge3NlbnQsc2tpcHBlZCx1bmNlcnRhaW4sZWxpZ2libGU6dGFza3MubGVuZ3RoLHBhZ2VzfTsKIH0KIHJldHVybiB7YWN0aXZlLCBhc3luYyBoYW5kbGUodXBkYXRlLGFwaSl7Y29uc3QgcT11cGRhdGU/LmNhbGxiYWNrX3F1ZXJ5O2NvbnN0IG09dXBkYXRlPy5tZXNzYWdlO2NvbnN0IGNvbW1hbmQ9dHlwZW9mIG0/LnRleHQ9PT0nc3RyaW5nJyYmL15cLyh0YXNrc3xvcmdhbml6ZXIpKD86QFtBLVphLXowLTlfXSspPyg/OlxzfCQpLy50ZXN0KG0udGV4dCk7Y29uc3QgcmVzZXJ2ZWQ9dHlwZW9mIHE/LmRhdGE9PT0nc3RyaW5nJyYmcS5kYXRhLnN0YXJ0c1dpdGgoJ29yZzonKTtpZighY29tbWFuZCYmIXJlc2VydmVkKXJldHVybiBmYWxzZTtjb25zdCBmcm9tPXE/LmZyb20/P20/LmZyb20sY2hhdD1xPy5tZXNzYWdlPy5jaGF0Pz9tPy5jaGF0O2lmKCFwcml2YXRlT3duZXIoZnJvbSxjaGF0KSl7aWYocT8uaWQpYXdhaXQgYXBpLmNhbGwoJ2Fuc3dlckNhbGxiYWNrUXVlcnknLHtjYWxsYmFja19xdWVyeV9pZDpxLmlkLHRleHQ6J9Cd0LXQtNC+0YHRgtGD0L/QvdC+J30pLmNhdGNoKCgpPT57fSk7cmV0dXJuIHRydWU7fWlmKGNvbW1hbmQpe2F3YWl0IG5vdGlmeShhcGksJ21hbnVhbCcsbW9zY293KG5vdygpKS5kYXksdHJ1ZSk7cmV0dXJuIHRydWU7fWNvbnN0IG1hdGNoPS9eb3JnOihkb25lfGRlZmVyfGRldGFpbCk6KEZJLVxkezMsfSkkLy5leGVjKHEuZGF0YSk7aWYoIW1hdGNoKXthd2FpdCBhcGkuY2FsbCgnYW5zd2VyQ2FsbGJhY2tRdWVyeScse2NhbGxiYWNrX3F1ZXJ5X2lkOnEuaWQsdGV4dDon0J3QtdC40LfQstC10YHRgtC90LDRjyDQutC+0LzQsNC90LTQsCd9KTtyZXR1cm4gdHJ1ZTt9Y29uc3QgWyxhY3Rpb24saWRdPW1hdGNoO2F3YWl0IGFwaS5jYWxsKCdhbnN3ZXJDYWxsYmFja1F1ZXJ5Jyx7Y2FsbGJhY2tfcXVlcnlfaWQ6cS5pZH0pO2NvbnN0IGRheT1tb3Njb3cobm93KCkpLmRheTsKIGlmKGFjdGlvbj09PSdkZXRhaWwnKXtjb25zdCB0PShhd2FpdCBwY2MucmVhZCgpKS5maW5kKHQ9PnQuaWQ9PT1pZCk7YXdhaXQgYXBpLmNhbGwoJ3NlbmRNZXNzYWdlJyx7Y2hhdF9pZDpvd25lcklkLHRleHQ6dD9gJHt0LmlkfSDCtyAke3Nob3J0KHQudGl0bGUsNDAwKX1cbiR7dC5wcmlvcml0eX0gwrcgJHt0LnN0YXR1c31cbtCd0LDQv9GA0LDQstC70LXQvdC40LU6ICR7dC50ZWFtfVxu0KHQu9C10LTRg9GO0YnQtdC1INC00LXQudGB0YLQstC40LU6ICR7c2hvcnQodC5uZXh0LDIyMDApfVxu0JTQsNGC0LA6ICR7dC5kdWV8fCfQvdC1INC90LDQt9C90LDRh9C10L3QsCd9YDon0JfQsNC00LDRh9CwINC90LUg0L3QsNC50LTQtdC90LAnfSk7cmV0dXJuIHRydWU7fQogY29uc3QgcmVzdWx0PWF3YWl0IGpvdXJuYWwud2l0aFRhc2soaWQsYXN5bmMoZGIpPT57Y29uc3QgZXhpc3Rpbmc9YXdhaXQgam91cm5hbC5hY3Rpb24ocS5pZCxkYik7aWYoZXhpc3RpbmcpcmV0dXJuIGV4aXN0aW5nO2lmKGF3YWl0IGpvdXJuYWwudW5yZXNvbHZlZChpZCxkYikpcmV0dXJuIHtzdGF0ZTondW5jZXJ0YWluJyx0ZXh0OmAke2lkfTog0L/RgNC10LTRi9C00YPRidCw0Y8g0L7Qv9C10YDQsNGG0LjRjyDRgtGA0LXQsdGD0LXRgiDRgdCy0LXRgNC60Lgg0YEgUENDLmB9O2NvbnN0IHQ9KGF3YWl0IHBjYy5yZWFkKCkpLmZpbmQodD0+dC5pZD09PWlkKTtpZighdHx8dC5jbG9zZWQpcmV0dXJuIHtzdGF0ZTonbm9vcCcsdGV4dDon0JfQsNC00LDRh9CwINC+0YLRgdGD0YLRgdGC0LLRg9C10YIg0LjQu9C4INGD0LbQtSDQt9Cw0LLQtdGA0YjQtdC90LAnfTtjb25zdCB2YWx1ZT1hY3Rpb249PT0nZG9uZSc/J9CS0YvQv9C+0LvQvdC10L3Qvic6dG9tb3Jyb3coZGF5KTtpZihhY3Rpb249PT0nZGVmZXInJiZ0LmR1ZT49dmFsdWUpcmV0dXJuIHtzdGF0ZTonbm9vcCcsdGV4dDpg0KPQttC1INC/0LXRgNC10L3QtdGB0LXQvdC+INC90LAgJHt0LmR1ZX1gfTthd2FpdCBqb3VybmFsLmJlZ2luQWN0aW9uKHEuaWQsaWQsYWN0aW9uLHQsdmFsdWUsZGIpO3RyeXtjb25zdCB1cGRhdGVkPWF3YWl0IHBjYy5jaGFuZ2UodCxhY3Rpb24sdmFsdWUpO2NvbnN0IHJlc3VsdD17c3RhdGU6J2FwcGxpZWQnLHRleHQ6YWN0aW9uPT09J2RvbmUnP2Ake2lkfTog0LLRi9C/0L7Qu9C90LXQvdC+INCyIFBDQ2A6YCR7aWR9OiDQv9C10YDQtdC90LXRgdC10L3QviDQvdCwICR7dmFsdWV9YH07YXdhaXQgam91cm5hbC5lbmRBY3Rpb24ocS5pZCwnYXBwbGllZCcsdXBkYXRlZCxkYik7cmV0dXJuIHJlc3VsdDt9Y2F0Y2h7YXdhaXQgam91cm5hbC5lbmRBY3Rpb24ocS5pZCwndW5jZXJ0YWluJyxudWxsLGRiKTtyZXR1cm4ge3N0YXRlOid1bmNlcnRhaW4nLHRleHQ6YCR7aWR9OiDQuNC30LzQtdC90LXQvdC40LUg0L3QtSDQv9C+0LTRgtCy0LXRgNC20LTQtdC90L4uINCf0YDQvtCy0LXRgNGM0YLQtSBQQ0M7INCw0LLRgtC+0LzQsNGC0LjRh9C10YHQutC+0LPQviDQv9C+0LLRgtC+0YDQsCDQvdC10YIuYH07fX0pOwogYXdhaXQgYXBpLmNhbGwoJ3NlbmRNZXNzYWdlJyx7Y2hhdF9pZDpvd25lcklkLHRleHQ6cmVzdWx0LnRleHQ/PyhyZXN1bHQuc3RhdGU9PT0nYXBwbGllZCc/J9Cj0LbQtSDQvtCx0YDQsNCx0L7RgtCw0L3Qvic6J9Ce0L/QtdGA0LDRhtC40Y8g0YDQsNC90LXQtSDQt9Cw0YDQtdCz0LjRgdGC0YDQuNGA0L7QstCw0L3QsDsg0L/RgNC+0LLQtdGA0YzRgtC1IFBDQycpfSk7Ly8gU2hhcmVkIGxpc3QgYnV0dG9ucyByZW1haW47IGVhY2ggY2xpY2sgcmVjaGVja3MgdGhlIGF1dGhvcml0YXRpdmUgUENDIHJvdy4KIHJldHVybiB0cnVlO30sIGFzeW5jIHRpY2soYXBpLGF0PW5vdygpKXtjb25zdCB7ZGF5LHRpbWV9PW1vc2NvdyhhdCk7Y29uc3Qgc2xvdD1zY2hlZHVsZVt0aW1lXTtpZighc2xvdClyZXR1cm4ge291dHNpZGU6dHJ1ZX07cmV0dXJuIG5vdGlmeShhcGksc2xvdCxkYXkpO319Owp9Ci8vIENyZWRlbnRpYWxzIG5ldmVyIGxlYXZlIHRoZSBzZXJ2ZXI7IHNlcGFyYXRlIHRlc3Qgc3ByZWFkc2hlZXQgaXMgbWFuZGF0b3J5IGluIHRlc3QgbW9kZS4KZXhwb3J0IGZ1bmN0aW9uIGdvb2dsZVBjYyh7c3ByZWFkc2hlZXRJZCxjcmVkZW50aWFsLGZldGNoZXI9ZmV0Y2gsbm93PSgpPT5EYXRlLm5vdygpfSl7aWYoIXNwcmVhZHNoZWV0SWR8fCFjcmVkZW50aWFsPy5jbGllbnRfZW1haWx8fCFjcmVkZW50aWFsPy5wcml2YXRlX2tleSl0aHJvdyBFcnJvcignUENDX0NPTkZJR19NSVNTSU5HJyk7bGV0IGFjY2VzcyxleHBpcnk9MDthc3luYyBmdW5jdGlvbiBhdXRoKCl7aWYoYWNjZXNzJiZleHBpcnk+bm93KCkrNjAwMDApcmV0dXJuIGFjY2Vzcztjb25zdCBpYXQ9TWF0aC5mbG9vcihub3coKS8xMDAwKSwgZW5jPXY9PkJ1ZmZlci5mcm9tKEpTT04uc3RyaW5naWZ5KHYpKS50b1N0cmluZygnYmFzZTY0dXJsJyk7Y29uc3QgbXNnPWVuYyh7YWxnOidSUzI1NicsdHlwOidKV1QnfSkrJy4nK2VuYyh7aXNzOmNyZWRlbnRpYWwuY2xpZW50X2VtYWlsLHNjb3BlOidodHRwczovL3d3dy5nb29nbGVhcGlzLmNvbS9hdXRoL3NwcmVhZHNoZWV0cycsYXVkOidodHRwczovL29hdXRoMi5nb29nbGVhcGlzLmNvbS90b2tlbicsaWF0LGV4cDppYXQrMzYwMH0pO2NvbnN0IGFzc2VydGlvbj1tc2crJy4nK2NyZWF0ZVNpZ24oJ1JTQS1TSEEyNTYnKS51cGRhdGUobXNnKS5zaWduKGNyZWRlbnRpYWwucHJpdmF0ZV9rZXksJ2Jhc2U2NHVybCcpO2NvbnN0IHJlcz1hd2FpdCBmZXRjaGVyKCdodHRwczovL29hdXRoMi5nb29nbGVhcGlzLmNvbS90b2tlbicse21ldGhvZDonUE9TVCcsYm9keTpuZXcgVVJMU2VhcmNoUGFyYW1zKHtncmFudF90eXBlOid1cm46aWV0ZjpwYXJhbXM6b2F1dGg6Z3JhbnQtdHlwZTpqd3QtYmVhcmVyJyxhc3NlcnRpb259KSxyZWRpcmVjdDonZXJyb3InLHNpZ25hbDpBYm9ydFNpZ25hbC50aW1lb3V0KDEwMDAwKX0pO2NvbnN0IGQ9YXdhaXQgcmVzLmpzb24oKTtpZighcmVzLm9rfHwhZC5hY2Nlc3NfdG9rZW4pdGhyb3cgRXJyb3IoJ1BDQ19BVVRIX0ZBSUxFRCcpO2FjY2Vzcz1kLmFjY2Vzc190b2tlbjtleHBpcnk9bm93KCkrTWF0aC5taW4oTnVtYmVyKGQuZXhwaXJlc19pbil8fDM2MDAsMzYwMCkqMTAwMDtyZXR1cm4gYWNjZXNzO30KIGFzeW5jIGZ1bmN0aW9uIHJlcShwYXRoLG9wdHM9e30pe2NvbnN0IHJlcz1hd2FpdCBmZXRjaGVyKGBodHRwczovL3NoZWV0cy5nb29nbGVhcGlzLmNvbS92NC9zcHJlYWRzaGVldHMvJHtlbmNvZGVVUklDb21wb25lbnQoc3ByZWFkc2hlZXRJZCl9LyR7cGF0aH1gLHsuLi5vcHRzLGhlYWRlcnM6e0F1dGhvcml6YXRpb246YEJlYXJlciAke2F3YWl0IGF1dGgoKX1gLCdDb250ZW50LVR5cGUnOidhcHBsaWNhdGlvbi9qc29uJ30scmVkaXJlY3Q6J2Vycm9yJyxzaWduYWw6QWJvcnRTaWduYWwudGltZW91dCgxMjAwMCl9KTtpZighcmVzLm9rKXRocm93IEVycm9yKCdQQ0NfSFRUUF9FUlJPUicpO3JldHVybiByZXMuanNvbigpO31jb25zdCByZWFkPWFzeW5jKCk9PnBhcnNlVGFza3MoKGF3YWl0IHJlcSgndmFsdWVzLycrZW5jb2RlVVJJQ29tcG9uZW50KCdUQVNLUyFBOkgnKSsnP3ZhbHVlUmVuZGVyT3B0aW9uPUZPUk1BVFRFRF9WQUxVRScpKS52YWx1ZXMpO3JldHVybiB7cmVhZCxhc3luYyBjaGFuZ2UoZXhwZWN0ZWQsYWN0aW9uLHZhbHVlKXtjb25zdCBjdXJyZW50PShhd2FpdCByZWFkKCkpLmZpbmQoeD0+eC5pZD09PWV4cGVjdGVkLmlkKTtpZighY3VycmVudHx8Y3VycmVudC5maW5nZXJwcmludCE9PWV4cGVjdGVkLmZpbmdlcnByaW50fHxjdXJyZW50LnJvdyE9PWV4cGVjdGVkLnJvd3x8Y3VycmVudC5jbG9zZWQpdGhyb3cgRXJyb3IoJ1BDQ19DT05GTElDVCcpO2NvbnN0IGNvbD1hY3Rpb249PT0nZG9uZSc/J0YnOidIJzthd2FpdCByZXEoJ3ZhbHVlcy8nK2VuY29kZVVSSUNvbXBvbmVudChgVEFTS1MhJHtjb2x9JHtjdXJyZW50LnJvd31gKSsnP3ZhbHVlSW5wdXRPcHRpb249UkFXJyx7bWV0aG9kOidQVVQnLGJvZHk6SlNPTi5zdHJpbmdpZnkoe3ZhbHVlczpbW3ZhbHVlXV19KX0pO2NvbnN0IHZlcmlmaWVkPShhd2FpdCByZWFkKCkpLmZpbmQoeD0+eC5pZD09PWV4cGVjdGVkLmlkKTtpZighdmVyaWZpZWR8fHZlcmlmaWVkLnJvdyE9PWV4cGVjdGVkLnJvd3x8KGFjdGlvbj09PSdkb25lJz92ZXJpZmllZC5zdGF0dXM6dmVyaWZpZWQuZHVlKSE9PXZhbHVlKXRocm93IEVycm9yKCdQQ0NfV1JJVEVfVU5DT05GSVJNRUQnKTtyZXR1cm4gdmVyaWZpZWQ7fX07fQpleHBvcnQgZnVuY3Rpb24gcGdKb3VybmFsKHBvb2wpe2NvbnN0IHF1ZXJ5PShkYixzLHA9W10pPT5kYi5xdWVyeShzLHApO3JldHVybiB7YXN5bmMgcmVzZXJ2ZShrZXksaWQsZGF5LHNsb3Qpe3JldHVybiAhIShhd2FpdCBxdWVyeShwb29sLGBJTlNFUlQgSU5UTyBmaV9vcmdhbml6ZXIubm90aWZpY2F0aW9ucyhrLHRhc2tfaWQsZGF5LHNsb3Qsc3RhdGUpIFZBTFVFUygkMSwkMiwkMywkNCwnc2VuZGluZycpIE9OIENPTkZMSUNUIERPIE5PVEhJTkcgUkVUVVJOSU5HIGtgLFtrZXksaWQsZGF5LHNsb3RdKSkucm93Q291bnQ7fSxhc3luYyBmaW5pc2goa2V5LHN0YXRlLG1pZCl7YXdhaXQgcXVlcnkocG9vbCxgVVBEQVRFIGZpX29yZ2FuaXplci5ub3RpZmljYXRpb25zIFNFVCBzdGF0ZT0kMixtZXNzYWdlX2lkPSQzLGZpbmlzaGVkX2F0PW5vdygpIFdIRVJFIGs9JDEgQU5EIHN0YXRlPSdzZW5kaW5nJ2AsW2tleSxzdGF0ZSxtaWRdKTt9LGFzeW5jIHdpdGhUYXNrKGlkLGZuKXtjb25zdCBkYj1hd2FpdCBwb29sLmNvbm5lY3QoKTt0cnl7YXdhaXQgcXVlcnkoZGIsJ1NFTEVDVCBwZ19hZHZpc29yeV9sb2NrKGhhc2h0ZXh0ZXh0ZW5kZWQoJDEsIDIwMjYxMjE1KSknLFsnZmlfb3JnYW5pemVyOicraWRdKTtyZXR1cm4gYXdhaXQgZm4oZGIpO31maW5hbGx5e3RyeXthd2FpdCBxdWVyeShkYiwnU0VMRUNUIHBnX2Fkdmlzb3J5X3VubG9jayhoYXNodGV4dGV4dGVuZGVkKCQxLCAyMDI2MTIxNSkpJyxbJ2ZpX29yZ2FuaXplcjonK2lkXSk7ZGIucmVsZWFzZSgpO31jYXRjaHtkYi5yZWxlYXNlKHRydWUpO319fSxhc3luYyBhY3Rpb24oa2V5LGRiKXtyZXR1cm4gKGF3YWl0IHF1ZXJ5KGRiLCdTRUxFQ1Qgc3RhdGUgRlJPTSBmaV9vcmdhbml6ZXIuYWN0aW9ucyBXSEVSRSBrPSQxJyxba2V5XSkpLnJvd3NbMF0/P251bGw7fSxhc3luYyB1bnJlc29sdmVkKGlkLGRiKXtyZXR1cm4gISEoYXdhaXQgcXVlcnkoZGIsIlNFTEVDVCAxIEZST00gZmlfb3JnYW5pemVyLmFjdGlvbnMgV0hFUkUgdGFza19pZD0kMSBBTkQgc3RhdGUgSU4gKCdwcm9jZXNzaW5nJywndW5jZXJ0YWluJykgTElNSVQgMSIsW2lkXSkpLnJvd0NvdW50O30sYXN5bmMgYmVnaW5BY3Rpb24oa2V5LGlkLGFjdGlvbix0LHZhbHVlLGRiKXthd2FpdCBxdWVyeShkYixgSU5TRVJUIElOVE8gZmlfb3JnYW5pemVyLmFjdGlvbnMoayx0YXNrX2lkLGFjdGlvbixiZWZvcmVfc3RhdGUsdGFyZ2V0LHN0YXRlKSBWQUxVRVMoJDEsJDIsJDMsJDQ6Ompzb25iLCQ1LCdwcm9jZXNzaW5nJylgLFtrZXksaWQsYWN0aW9uLEpTT04uc3RyaW5naWZ5KHQpLHZhbHVlXSk7fSxhc3luYyBlbmRBY3Rpb24oa2V5LHN0YXRlLGFmdGVyLGRiKXthd2FpdCBxdWVyeShkYixgVVBEQVRFIGZpX29yZ2FuaXplci5hY3Rpb25zIFNFVCBzdGF0ZT0kMixhZnRlcl9zdGF0ZT0kMzo6anNvbmIsZmluaXNoZWRfYXQ9bm93KCkgV0hFUkUgaz0kMSBBTkQgc3RhdGU9J3Byb2Nlc3NpbmcnYCxba2V5LHN0YXRlLEpTT04uc3RyaW5naWZ5KGFmdGVyKV0pO319O30K' | base64 -d > organizer.mjs
+          echo 'd36d0c5f1d08ac2a2c63a20065c54cc868f3a8277aa95efea5d325e20619f8e3  organizer.mjs' | sha256sum -c -
+          node --check index.mjs
+          node --check organizer.mjs
+      - name: Install existing Neon CLI
+        run: npm install -g neonctl@9.16.2 --no-audit --no-fund
+      - name: Deploy only to existing test branch and verify unchanged webhook
+        env:
+          NEON_KEY: ${{ secrets.FI_NEON_API_KEY }}
+          BOT_TOKEN: ${{ secrets.FI_TEST_TELEGRAM_BOT_TOKEN }}
+          GOOGLE_CREDENTIALS: ${{ secrets.FI_PCC_GOOGLE_READONLY_JSON }}
+        run: |
+          python3 - <<'PY'
+          import os,json,urllib.request,urllib.error,time,sys,subprocess,hmac,hashlib
+          def call(url,body=None,headers=None,method=None):
+              for n in range(3 if body is None else 1):
+                  try:
+                      req=urllib.request.Request(url,data=json.dumps(body).encode() if body is not None else None,headers=headers or {},method=method)
+                      with urllib.request.urlopen(req,timeout=45) as r: return json.load(r)
+                  except Exception as e:
+                      print('QA_HTTP_FAIL '+type(e).__name__,flush=True)
+                      if n==2 or body is not None: sys.exit('QA_HTTP_EXHAUSTED')
+                      time.sleep(2**(n+1))
+          project='winter-bonus-54939231';branch='br-frosty-bar-bhvdo1yn';root='https://console.neon.tech/api/v2/projects/'+project+'/branches/'+branch
+          h={'Authorization':'Bearer '+os.environ['NEON_KEY'],'Content-Type':'application/json'}
+          b=call(root,headers=h).get('branch',{})
+          if b.get('id')!=branch or b.get('default') is not False or b.get('primary') is True:sys.exit('BRANCH_GUARD')
+          f=call(root+'/functions/fi013test',headers=h);f=f.get('function',f)
+          if (f.get('active_deployment') or {}).get('id')!=16:sys.exit('BASE_DEPLOYMENT_CHANGED')
+          url=f.get('invocation_url','').rstrip('/')
+          if url!='https://br-frosty-bar-bhvdo1yn-fi013test.compute.c-10.eu-central-1.aws.neon.tech':sys.exit('URL_GUARD')
+          def tg(method,body):
+              r=call('https://api.telegram.org/bot'+os.environ['BOT_TOKEN']+'/'+method,body,{'Content-Type':'application/json'})
+              if r.get('ok') is not True:sys.exit('TG_GUARD')
+              return r['result']
+          bot=tg('getMe',{})
+          if bot.get('username','').lower()!='fabrika_iskov_testbot'.replace('_','') or bot.get('is_bot') is not True:sys.exit('BOT_GUARD')
+          info=tg('getWebhookInfo',{})
+          if info.get('url')!=url+'/webhook-test' or 'callback_query' not in info.get('allowed_updates',[]):sys.exit('WEBHOOK_GUARD')
+          auth=hmac.new(os.environ['BOT_TOKEN'].encode(),b'FI024-QA-auth-v1',hashlib.sha256).hexdigest()
+          wh=hmac.new(os.environ['BOT_TOKEN'].encode(),b'FI024-QA-webhook-v1',hashlib.sha256).hexdigest()
+          print('::add-mask::'+auth);print('::add-mask::'+wh)
+          env=dict(os.environ,NEON_API_KEY=os.environ['NEON_KEY'])
+          def cli(args):
+              p=subprocess.run(['neonctl',*args],cwd='/tmp/fi024-schedule-build',env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=120)
+              if p.returncode:sys.exit('CLI_FAILED '+args[0])
+          cli(['link','--project-id',project,'--branch-id',branch])
+          cli(['functions','deploy','fi013test','--src','index.mjs','--env','FI_TEST_TOKEN='+os.environ['BOT_TOKEN'],'--env','FI_TEST_AUTH='+auth,'--env','FI_TEST_WEBHOOK_SECRET='+wh,'--env','FI_PCC_GOOGLE_READONLY_JSON='+os.environ['GOOGLE_CREDENTIALS'],'--env','FI_ORGANIZER_QA=true'])
+          for _ in range(24):
+              f=call(root+'/functions/fi013test',headers=h);f=f.get('function',f)
+              d=f.get('current_deployment') or {}
+              if d.get('status')=='failed':sys.exit('DEPLOY_FAILED')
+              if d.get('status')=='completed' and d.get('id')!=16 and (f.get('active_deployment') or {}).get('id')==d.get('id'):break
+              time.sleep(4)
+          else:sys.exit('DEPLOY_NOT_CONFIRMED')
+          health=call(url+'/health')
+          if health.get('mode')!='pcc-media-v09' or health.get('branch_ok') is not True:sys.exit('HEALTH_REGRESSION')
+          info2=tg('getWebhookInfo',{})
+          if info2.get('url')!=info.get('url') or info2.get('allowed_updates')!=info.get('allowed_updates'):sys.exit('WEBHOOK_CHANGED')
+          # A public request must not be able to invoke a scheduled handler.
+          for path in ('/organizer-tick','/organizer-schedule-qa'):
+              try:
+                  req=urllib.request.Request(url+path,data=b'{}',headers={'Content-Type':'application/json','X-Neon-Trigger-Invocation-Id':'forged'},method='POST')
+                  with urllib.request.urlopen(req,timeout=20) as res:sys.exit('PUBLIC_TRIGGER_NOT_BLOCKED')
+              except urllib.error.HTTPError as e:
+                  if e.code not in (401,403):sys.exit('UNEXPECTED_TRIGGER_GUARD '+str(e.code))
+          print('FI024_SCHEDULE_DEPLOY_OK '+str(d.get('id'))+'; webhook unchanged; forged trigger blocked; no sends')
+          PY
