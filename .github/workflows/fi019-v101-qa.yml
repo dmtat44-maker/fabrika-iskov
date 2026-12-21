@@ -26,3 +26,4 @@ jobs:
           node --check contractor-cloud-v101.mjs
           node contractor-cloud-v101.mjs --emit-synthetic > /dev/null
           node contractor-revision-test-v10.2.mjs
+          node contractor-money-test-v10.3.mjs
