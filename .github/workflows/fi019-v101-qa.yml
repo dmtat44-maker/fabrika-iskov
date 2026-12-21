@@ -25,3 +25,4 @@ jobs:
           node --check contractor-adapter-v10.1.mjs
           node --check contractor-cloud-v101.mjs
           node contractor-cloud-v101.mjs --emit-synthetic > /dev/null
+          node contractor-revision-test-v10.2.mjs
