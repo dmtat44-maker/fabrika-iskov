@@ -1,0 +1,1 @@
+REVOKE SELECT ON fi019_v104_review.money_links FROM fi019_v10_app_qa;
