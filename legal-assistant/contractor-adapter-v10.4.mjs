@@ -7,7 +7,7 @@ export function createAdapter(pool){
    const draft=await prepare(request);
    if(draft.status!=='draft')return block(draft.reason||'prior_review_required');
    if(draft.finalReview!=='internal_qa_approved')return block('prior_final_review_required');
-   const q=await pool.query('SELECT c.principal,m.interest,m.penalty,m.losses FROM fi019_v104_review.chain c JOIN fi019_v104_review.money_links m USING(document_hash) WHERE c.document_hash=$1',[draft.documentHash]);
+   const q=await pool.query('SELECT * FROM fi019_v104_review.checked_money($1)',[draft.documentHash]);
    const row=q.rows.length===1?q.rows[0]:null;
    if(!row||!['principal','interest','penalty','losses'].every(k=>String(row[k])===String(draft[k==='principal'?'balance':k]??0)))return block('v104_money_review_required');
    return {...draft,internalOnly:true,release:false,sale:false,finalReview:'internal_qa_v104_linked'};
