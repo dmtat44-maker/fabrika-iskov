@@ -1,7 +1,7 @@
 import {createAdapter as previous} from './contractor-adapter-v10.3.mjs';
 const block=reason=>({status:'review',reason,release:false,sale:false});
 export function createAdapter(pool){
- const prepare=previous(pool);
+ const prepare=previous({query:(sql,args)=>pool.query(sql.replace('fi019_v103_review.reserve(', 'fi019_v104_review.reserve_checked('),args)});
  return async request=>{
   try{
    const draft=await prepare(request);
