@@ -28,3 +28,5 @@ jobs:
           node contractor-revision-test-v10.2.mjs
           node contractor-money-test-v10.3.mjs
           node contractor-adapter-test-v10.4.mjs
+          node --check contractor-cloud-fixtures-v104.mjs
+          node --check contractor-cloud-adapter-bridge-v104.mjs

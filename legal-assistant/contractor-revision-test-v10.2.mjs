@@ -1,7 +1,8 @@
+import {fileURLToPath} from 'node:url';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {createAdapter,release} from './contractor-adapter-v10.2.mjs';
-const a=JSON.parse(execFileSync(process.execPath,[new URL('./contractor-fixtures-v10.2.mjs',import.meta.url).pathname,'10000000-0000-4000-8000-000000000001','10000000-0000-4000-8000-000000000002','10000000-0000-4000-8000-000000000003'],{encoding:'utf8'}));
+const a=JSON.parse(execFileSync(process.execPath,[fileURLToPath(new URL('./contractor-fixtures-v10.2.mjs',import.meta.url)),'10000000-0000-4000-8000-000000000001','10000000-0000-4000-8000-000000000002','10000000-0000-4000-8000-000000000003'],{encoding:'utf8'}));
 const x=a[0];let n=0;
 for(const decision of ['qualification_stale','qualification_expired','document_revoked','reconciliation_required','period_conflict']){
  const prepare=createAdapter({query:async(sql)=>{
