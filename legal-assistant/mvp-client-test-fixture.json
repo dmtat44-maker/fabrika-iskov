@@ -1,0 +1,111 @@
+{
+  "fixture": {
+    "status": "local synthetic draft only; not cloud evidence",
+    "input": {
+      "facts": {
+        "mode": "general_voluntary",
+        "qualified": true,
+        "specialCalendar": false,
+        "specialContract": false,
+        "disputed": false,
+        "acceptance": "none",
+        "customerFault": false,
+        "forceMajeure": false,
+        "price": 10000000,
+        "deliveryConfirmed": false,
+        "holdings": [],
+        "zeroDeductionsVerified": true,
+        "contractPenalty": "absent",
+        "contractPenaltyEvidence": "contract clause"
+      },
+      "contractId": "QA-V104-DEC018-CLOUD-20261228",
+      "reviewEpoch": 1,
+      "phase": "before_delivery",
+      "asOf": "2026-12-17",
+      "noticeDate": null,
+      "demandDate": null,
+      "journal": {
+        "contractId": "QA-V104-DEC018-CLOUD-20261228",
+        "asOf": "2026-12-17",
+        "verified": true,
+        "payments": [
+          {
+            "id": "a",
+            "bankId": "a",
+            "kind": "advance",
+            "amount": 5000000,
+            "date": "2026-12-01",
+            "contractId": "QA-V104-DEC018-CLOUD-20261228",
+            "document": "a",
+            "line": "1",
+            "verified": true
+          }
+        ]
+      },
+      "deadline": null,
+      "claims": null
+    },
+    "fields": {
+      "recipient": "QA-V104-DEC018-CLOUD-20261228",
+      "sender": "QA",
+      "contract": "QA-V104-DEC018-CLOUD-20261228",
+      "work": "QA V104 synthetic",
+      "facts": "QA synthetic",
+      "basisEvidence": "QA evidence",
+      "requisites": "QA",
+      "attachments": "QA",
+      "date": "2026-12-17",
+      "signature": "QA"
+    },
+    "q": {
+      "penaltyHistory": null,
+      "inputHash": "1028c97270389873374de1a481807aa1f404abc0cc9de55dbf57bf0f060b1e49",
+      "requestHash": "c234ba3cb5e9351fa82bd065cc2f71e0e7d209b64dbb957449174bf90125517d",
+      "caseFacts": "checked",
+      "reviewerRef": "fi019_v101_facts_login",
+      "recordRef": "QA-V104-DEC018-CLOUD-20261228",
+      "priceBasisHash": null,
+      "moneyPenalty": "absent_same_obligation",
+      "moneyPenaltyPeriod": "2026-12-17",
+      "otherInterestRate": false,
+      "statutoryPenalty": false,
+      "interestOverlap": false,
+      "lossPenaltyType": "none",
+      "priorRecovery": 0,
+      "lossOverlap": false,
+      "lossBasisHash": null,
+      "reviewEpoch": 1,
+      "ledgerPriceScope": "order",
+      "ledgerPrice": 10000000,
+      "ledgerHistoricalUsed": 0,
+      "reviewedMoney": {
+        "phase": "before_delivery",
+        "balance": 5000000,
+        "interest": 0,
+        "penalty": 0,
+        "losses": 0
+      }
+    },
+    "draft": {
+      "status": "draft",
+      "balance": 5000000,
+      "advance": 5000000,
+      "returned": 0,
+      "phase": "before_delivery",
+      "release": false,
+      "sale": false,
+      "text": "Кому: QA-V104-DEC018-CLOUD-20261228\nОт: QA\nДоговор QA-V104-DEC018-CLOUD-20261228. Работа: QA V104 synthetic.\nЗаявленные обстоятельства: QA synthetic\nДокументы для проверки основания: QA evidence\nНа дату 2026-12-17 аванс 50000,00 руб., возвращено 0,00 руб., остаток по журналу 50000,00 руб.\nНа основании ст. 717 ГК РФ отказываюсь от исполнения договора.\nДопустимость отказа до сдачи результата и условия договора требуют проверки. Учитываются выполненная часть и возможные убытки подрядчика в пределах ст. 717 ГК РФ; спорные вычеты и зачет — отдельно.\nТребую вернуть 50000,00 руб.\nРеквизиты: QA\nПриложения: QA\nДата: 2026-12-17\nQA",
+      "templateHash": "0f3798715cf9b56a1b056a97c22ffdeebee47b4627b12d19d6885ba186dda310",
+      "requestHash": "c234ba3cb5e9351fa82bd065cc2f71e0e7d209b64dbb957449174bf90125517d",
+      "qualificationRef": "QA-V104-DEC018-CLOUD-20261228",
+      "documentReviewRequired": true,
+      "internalOnly": true,
+      "documentHash": "9c9c02fc29700d2adda9ae7bd6f3ebeec22f3c575f473e8da07b0972fbaf68f0"
+    },
+    "templateHash": "0f3798715cf9b56a1b056a97c22ffdeebee47b4627b12d19d6885ba186dda310",
+    "anchor": "b5524298a8c02aae6e7c17f22179584f2e499653c399ff79f47d94da5799cddf",
+    "evidence": "9eaf86c2aa3e25de6a3f38a34bb982ab0b5fe6d49cacbd8049ff8b406d54ced4",
+    "textSha256": "c48acde84e7f4d18d5e5e936fda467635e0ae6bd8bbd585186e87371e3c56550"
+  }
+}
+
