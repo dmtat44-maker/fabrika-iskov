@@ -1,0 +1,6 @@
+import assert from 'node:assert/strict';
+import {createQuestionnaireRouter} from './mvp-client-router.mjs';
+const state={};const router=createQuestionnaireRouter({store:{transact:fn=>fn(state)},allowedOwners:new Set(['101'])});let update_id=0;
+const call=text=>router({update_id:++update_id,message:{from:{id:101},chat:{id:101,type:'private'},text}});
+assert.equal((await call('/start')).screen,'01');assert.equal((await call('Подобрать документ')).screen,'02');assert.equal((await call('Договоры, работы и услуги')).screen,'03');assert.equal((await call('Подрядчик не возвращает аванс')).screen,'04');assert.equal((await call('Проверить мою ситуацию')).screen,'05');assert.equal((await call('Продолжить')).id,'A01');assert.equal((await call('Предпринимательских')).id,'A02');assert.equal((await call('Назад')).id,'A01');assert.equal((await call('Отмена')).screen,'01');assert.equal((await call('Оплатить')).screen,'12');assert.equal((await call('Юридическая помощь')).route,'FI-022');assert.equal((await router({update_id:100,message:{from:{id:999},chat:{id:999,type:'private'},text:'/start'}})).error,'qa_access_denied');console.log('PASS local Telegram update routing, navigation, ownership and commercial block');
+
