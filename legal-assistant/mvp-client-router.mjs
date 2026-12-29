@@ -4,7 +4,7 @@ import {requestDigest} from './contractor-calculation-v10.mjs';
 const ids=Object.keys(questions);
 const view=(id)=>({...screens[id],screen:id});
 // Called by the existing authenticated webhook only after its secret and TEST identity checks.
-export function createQuestionnaireRouter({store,allowedOwners}){
+export function createQuestionnaireRouter({store,allowedOwners,qaAnswers=null}){
  return async function handleVerifiedUpdate(update){
   const from=update.message?.from??update.callback_query?.from;
   const chat=update.message?.chat??update.callback_query?.message?.chat;
@@ -36,6 +36,7 @@ export function createQuestionnaireRouter({store,allowedOwners}){
     const id=ids[session.step];const value=answer.replace(/\.$/,'');
     const free=['A03','A05','A06','A07','A08','A10'].includes(id);
     if(!free&&!questions[id].options.some(x=>x.replace(/\.$/,'')===value))return question();
+    if(qaAnswers&&qaAnswers[id]!==value)return save({screen:'question',id,text:'ТЕСТ: используйте согласованный синтетический ответ.',buttons:[...questions[id].options,'Назад','Отмена']});
     session.answers[id]=value;delete session.confirmation;session.groups={};
     if(++session.step<ids.length)return question();
     const groups=requiredGroups(session.answers);session.screen=groups.length?'conditional':'summary';session.groupQueue=groups;
@@ -59,5 +60,6 @@ export function createQuestionnaireRouter({store,allowedOwners}){
   });
  };
 }
+
 
 

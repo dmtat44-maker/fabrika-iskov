@@ -1,0 +1,124 @@
+name: FI-019 DEC-025 client integration final
+on:
+  push:
+    branches: ['fi019-mvp-client-v01-qa']
+    paths: ['legal-assistant/fi013test-rollback-verification.json']
+permissions:
+  contents: read
+concurrency:
+  group: fi019-dec025-client-integration-final
+  cancel-in-progress: false
+jobs:
+  integration:
+    if: github.ref == 'refs/heads/fi019-mvp-client-v01-qa' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Mandatory recovery proof and source-only candidate build
+        env:
+          GH_READ_TOKEN: ${{ github.token }}
+        run: |
+          test "$(git diff --name-status HEAD^ HEAD -- legal-assistant/fi013test-rollback-verification.json | cut -f1)" = A
+          python3 - <<'PY'
+          import os,json,hashlib,zipfile,base64,urllib.request,pathlib,subprocess
+          root=pathlib.Path('legal-assistant'); manifest=root/'fi013test-rollback-verification.json';archive=root/'fi013test-rollback-source.zip'
+          if not manifest.is_file() or not archive.is_file():raise SystemExit('ROLLBACK_DEPLOYMENT_17_PACKAGE_MISSING')
+          proof=json.loads(manifest.read_text());digest=lambda b:hashlib.sha256(b).hexdigest()
+          if proof.get('deploymentId')!=17 or proof.get('verifiedOriginalDeploymentBundle') is not True or not proof.get('provenanceReference') or digest(archive.read_bytes())!=proof.get('archiveSha256'):raise SystemExit('ROLLBACK_PROVENANCE_UNCONFIRMED')
+          with zipfile.ZipFile(archive) as z:
+            names=z.namelist()
+            if len(names)!=len(set(names)) or any(n.startswith('/') or '..' in pathlib.PurePosixPath(n).parts for n in names):raise SystemExit('ROLLBACK_ARCHIVE_INVALID')
+            if digest(z.read('index.mjs'))!='9409db0e0fce6c65d82b4d1d9ab6ff188977151ce27beff432108639164ec9d5' or digest(z.read('organizer.mjs'))!='d36d0c5f1d08ac2a2c63a20065c54cc868f3a8277aa95efea5d325e20619f8e3':raise SystemExit('ROLLBACK_SOURCE_MISMATCH')
+          endpoint='https://api.github.com/repos/dmtat44-maker/fabrika-iskov/contents/.github/workflows/fi024-restore-baseline.yml?ref=a5e33ca077b0b6a166a9a73975963219312a6c55'
+          try:
+            request=urllib.request.Request(endpoint,headers={'Authorization':'Bearer '+os.environ['GH_READ_TOKEN'],'Accept':'application/vnd.github+json'})
+            with urllib.request.urlopen(request,timeout=30) as resp:historical=json.load(resp)
+          except Exception:raise SystemExit('BASELINE_HISTORY_READ_FAILED')
+          if historical.get('sha')!='bf4117c1bf3b50e17725538a5f2a75df358a7b02':raise SystemExit('BASELINE_HISTORY_SHA_MISMATCH')
+          p=pathlib.Path('/tmp/fi019-dec025');p.mkdir();(p/'historical.yml').write_bytes(base64.b64decode(historical['content']))
+          subprocess.run(['node',str(root/'fi013test-mvp-qa-build.mjs'),str(p/'historical.yml'),str(root),str(p/'build')],check=True)
+          candidate=p/'build/candidate'
+          with zipfile.ZipFile(archive) as old,zipfile.ZipFile(p/'candidate.zip','w',zipfile.ZIP_DEFLATED) as out:
+            for name in old.namelist():
+              if name!='index.mjs':out.writestr(name,old.read(name))
+            out.writestr('index.mjs',(candidate/'index.mjs').read_bytes())
+            for path in (candidate/'legal-assistant').rglob('*.mjs'):
+              relative=path.relative_to(candidate).as_posix()
+              if relative in old.namelist():raise SystemExit('CANDIDATE_PATH_CONFLICT')
+              out.writestr(relative,path.read_bytes())
+          print('ROLLBACK_SOURCE_AND_PACKAGE_VERIFIED')
+          PY
+          node --check /tmp/fi019-dec025/build/candidate/index.mjs
+          node legal-assistant/mvp-client-integration-final-test.mjs
+      - name: One guarded QA deployment and integrated client readback
+        env:
+          NEON_KEY: ${{ secrets.FI_NEON_API_KEY }}
+          BOT_TOKEN: ${{ secrets.FI_TEST_TELEGRAM_BOT_TOKEN }}
+          QA_RUN_ID: ${{ github.run_id }}
+          QA_COMMIT: ${{ github.sha }}
+        run: |
+          node --input-type=module <<'JS'
+          import {readFile,mkdir,writeFile} from 'node:fs/promises';
+          import {prepareQaCase} from './legal-assistant/mvp-client-qa-review.mjs';
+          import {createNeonQaStore} from './legal-assistant/mvp-client-neon-store.mjs';
+          const project='winter-bonus-54939231',branch='br-frosty-bar-bhvdo1yn',endpoint='ep-steep-sunset-bha555bk',host=endpoint+'.c-10.eu-central-1.aws.neon.tech';
+          const base='https://console.neon.tech/api/v2/projects/'+project,fn='/branches/'+branch+'/functions/fi013test',url='https://br-frosty-bar-bhvdo1yn-fi013test.compute.c-10.eu-central-1.aws.neon.tech';
+          const token=process.env.BOT_TOKEN,key=process.env.NEON_KEY,runId=process.env.QA_RUN_ID,scope='qa-v01-integration-final-'+runId;
+          const result={result:'DEC025_INTEGRATION_FAIL',stage:'configuration',runId,commit:process.env.QA_COMMIT,release:false,sale:false};
+          let activeCandidate=null,appStore=null;const newKeys=['FI019_V101_APP_URL','FI019_MVP_QA_ENABLED','FI019_MVP_QA_SCOPE','FI019_MVP_QA_UNTIL'];
+          class SafeError extends Error{constructor(code){super(code);this.code=code;}}
+          const check=(test,code)=>{if(!test)throw new SafeError(code);};
+          const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+          async function json(address,options={},code='HTTP'){let response;try{response=await fetch(address,{...options,redirect:'error',signal:AbortSignal.timeout(25000)});}catch{throw new SafeError(code+'_NETWORK_OR_TIMEOUT');}check(response.ok,code+'_HTTP_'+response.status);try{return await response.json();}catch{throw new SafeError(code+'_INVALID_JSON');}}
+          const api=(path,body)=>json(base+path,{method:body?'POST':'GET',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},...(body?{body:JSON.stringify(body)}:{})},'NEON_API');
+          const tg=async method=>{const r=await json('https://api.telegram.org/bot'+token+'/'+method,{method:'POST'},'TELEGRAM');check(r.ok===true,'TG_API');return r.result;};
+          async function identity(){const me=await tg('getMe'),wh=await tg('getWebhookInfo');check(me.is_bot===true&&String(me.username).toLowerCase()==='fabrikaiskovtestbot'&&wh.url===url+'/webhook-test'&&wh.allowed_updates.includes('message')&&wh.allowed_updates.includes('callback_query'),'TEST_IDENTITY_GUARD');const health=await json(url+'/health',{},'FI024_HEALTH');check(health.ok===true&&health.branch_ok===true&&health.mode==='pcc-media-v09','FI024_HEALTH_GUARD');}
+          const metadata=async()=>{const r=await api(fn);return r.function??r;};
+          async function connection(role){const q=new URLSearchParams({branch_id:branch,endpoint_id:endpoint,database_name:'neondb',role_name:role,pooled:'false'});const r=await api('/connection_uri?'+q);const u=new URL(r.uri);check(u.hostname===host&&decodeURIComponent(u.username)===role&&u.pathname==='/neondb','QA_ROLE_CONNECTION_GUARD');return {uri:r.uri,async query(query,params=[]){const j=await json('https://'+host+'/sql',{method:'POST',headers:{'Content-Type':'application/json','Neon-Connection-String':r.uri},body:JSON.stringify({query,params})},'QA_SQL');check(Array.isArray(j.rows),'QA_SQL_ROWS');return {rows:j.rows};}};}
+          async function waitDeployment(id){for(let i=0;i<30;i++){const f=await metadata();if(f.current_deployment?.id===id&&f.current_deployment.status==='failed')throw new SafeError('DEPLOY_FAILED');if(f.active_deployment?.id===id&&f.active_deployment.status==='completed')return f;await sleep(3000);}throw new SafeError('DEPLOY_UNCONFIRMED');}
+          async function deploy(zip,environment){const r=await api(fn+'/deployments',{zip:zip.toString('base64'),environment});const id=r.deployment?.id??r.id;check(Number.isSafeInteger(id),'DEPLOY_ID_MISSING');return id;}
+          try{
+            check(token&&key&&/^\d+$/.test(runId),'QA_SECRETS_MISSING');const before=await metadata();check(before.active_deployment?.id===17&&before.active_deployment.status==='completed','BASELINE_CHANGED');await identity();result.baselineDeployment=17;result.identityVerified=true;
+            const branchMeta=(await api('/branches/'+branch)).branch;check(branchMeta.id===branch&&branchMeta.default===false&&branchMeta.primary!==true,'QA_BRANCH_GUARD');
+            const rollback=await readFile('legal-assistant/fi013test-rollback-source.zip');const candidate=await readFile('/tmp/fi019-dec025/candidate.zip');
+            result.stage='seed';const ownerPool=await connection('neondb_owner'),facts=await connection('fi019_v101_facts_login'),app=await connection('fi019_v101_app_login'),final=await connection('fi019_v101_final_login');
+            const owners=await ownerPool.query('SELECT owner_id::text AS owner FROM fi_organizer.owner_config WHERE singleton=true');check(owners.rows.length===1&&/^[1-9]\d{0,15}$/.test(owners.rows[0].owner),'QA_OWNER_INVALID');const owner=owners.rows[0].owner;
+            const fixture=JSON.parse((await readFile('legal-assistant/mvp-client-test-fixture.json','utf8')).replace(/^\uFEFF/,'')).fixture;
+            result.seed=await prepareQaCase({factsPool:facts,appPool:app,finalPool:final,fixture,scope,owner,token,runId});appStore=createNeonQaStore(app,scope);
+            result.stage='deploy';const until=new Date(Date.now()+20*60*1000).toISOString();
+            activeCandidate=await deploy(candidate,{FI019_V101_APP_URL:app.uri,FI019_MVP_QA_ENABLED:'true',FI019_MVP_QA_SCOPE:scope,FI019_MVP_QA_UNTIL:until});
+            const after=await waitDeployment(activeCandidate);check(before.active_deployment.environment.every(k=>after.active_deployment.environment.includes(k)),'LEGACY_ENVIRONMENT_MISSING');await identity();result.deployment=activeCandidate;
+            result.stage='client_window';console.log('QA_READY '+JSON.stringify({scope,until,runId,deployment:activeCandidate}));
+            for(let i=0;i<110;i++){
+              const snapshot=await appStore.transact(state=>{const orders=Object.values(state.orders);const tickets=Object.values(state.tickets).filter(t=>t.route==='FI-017');return {orders,tickets,paymentCount:Object.keys(state.payments).length};});
+              const order=snapshot.orders[0],receipts=order?Object.values(order.events).filter(e=>e.status==='verified'&&e.receipt?.downloadVerified):[];
+              if(snapshot.orders.length===1&&order.status==='delivered'&&receipts.length===2&&snapshot.paymentCount===1&&snapshot.tickets.length===1&&snapshot.tickets[0].status==='verified'){
+                check(receipts.every(x=>x.receipt.docxHash===order.docxHash)&&receipts[0].receipt.messageId!==receipts[1].receipt.messageId&&order.release===false&&order.sale===false,'QA_RECEIPT_GUARD');
+                result.orderId=order.id;result.docxHash=order.docxHash;result.receipts=receipts.map(x=>x.receipt);result.fi017={ticket:snapshot.tickets[0].ticket,receipt:snapshot.tickets[0].receipt};result.paymentCount=1;
+                await appStore.transact(state=>{state.qaClosed=true;});await identity();result.stage='complete';result.result='DEC025_CLIENT_INTEGRATION_PASS';break;
+              }
+              if(order?.status==='delivery_uncertain'||snapshot.tickets.some(t=>t.status==='uncertain'))throw new SafeError('QA_DELIVERY_UNCERTAIN');await sleep(10000);
+            }
+            check(result.result==='DEC025_CLIENT_INTEGRATION_PASS','QA_CLIENT_WINDOW_INCOMPLETE');
+          }catch(error){
+            result.code=error instanceof SafeError?error.code:'DEC025_UNEXPECTED';process.exitCode=1;
+            if(appStore)try{await appStore.transact(state=>{state.qaClosed=true;});}catch{}
+            if(activeCandidate!==null){try{const current=await metadata();if(current.active_deployment?.id===activeCandidate){const rollback=await readFile('legal-assistant/fi013test-rollback-source.zip');const remove=Object.fromEntries(newKeys.map(k=>[k,'']));const restored=await deploy(rollback,remove);await waitDeployment(restored);await identity();result.rollbackDeployment=restored;result.rollbackHealth=true;}}catch{result.rollbackUncertain=true;}}
+          }
+          await mkdir('dec025-proof',{recursive:true});await writeFile('dec025-proof/PROOF.json',JSON.stringify(result,null,2)+'\n');console.log('DEC025_PROOF '+JSON.stringify(result));
+          JS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fi019-dec025-sanitized-integration-proof
+          path: dec025-proof/PROOF.json
+          if-no-files-found: warn
+          retention-days: 7
+
+

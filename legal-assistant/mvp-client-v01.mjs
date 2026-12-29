@@ -47,15 +47,59 @@ export function createClient({store,pool,renderDocx,transport,allowedOwners,revi
  const checkDraft=(draft,request)=>draft.status==='draft'&&draft.finalReview==='internal_qa_v104_linked'&&draft.release===false&&draft.sale===false&&draft.internalOnly===true&&draft.requestHash===requestDigest(request)&&draft.documentHash===documentIdentity(draft,draft.requestHash)&&typeof draft.text==='string'&&!/[{}<>]/u.test(draft.text);
  return {
   async qualify(owner,answers,groups){guard(owner);const review=await reviewLookup(owner,requestDigest({answers,groups}));const mapped=mapToAdapter(answers,groups,review);if(!mapped.request)return mapped;const draft=await adapter(mapped.request);if(!checkDraft(draft,mapped.request))return {status:'manual_review',reason:draft.reason??'not_linked'};return {status:'applicable_qa',draft,requestHash:draft.requestHash};},
-  async createOrder(owner,answers,groups,confirmation,updateId){guard(owner);if(confirmation!==requestDigest({answers,groups}))fail('confirmation_required');const q=await this.qualify(owner,answers,groups);if(q.status!=='applicable_qa')fail('qualification_required');return store.transact(state=>{const key=String(owner)+':'+updateId;if(state.updates[key])return state.updates[key];const id=randomUUID();const o={id,owner:String(owner),product:product.code,version:product.version,terms:testTerms,qualification:q.draft,answerHash:confirmation,status:'checkout_ready',events:Object.create(null),release:false,sale:false};state.orders[id]=o;state.updates[key]=id;return id;});},
+  async createOrder(owner,answers,groups,confirmation,updateId){
+   guard(owner);if(confirmation!==requestDigest({answers,groups})||typeof updateId!=='string'||!updateId)fail('confirmation_required');
+   const key=String(owner)+':'+updateId;
+   const claim=await store.transact(state=>{
+    const existing=state.updates[key];if(existing)return {existing};
+    const id=randomUUID();state.updates[key]={status:'pending',id};return {id};
+   });
+   if(claim.existing){if(typeof claim.existing==='string')return claim.existing;if(claim.existing.status==='done')return claim.existing.id;fail('order_pending_reconciliation');}
+   try{
+    const q=await this.qualify(owner,answers,groups);if(q.status!=='applicable_qa')fail('qualification_required');
+    return await store.transact(state=>{
+     const pending=state.updates[key];if(pending?.status!=='pending'||pending.id!==claim.id)fail('order_claim_lost');
+     const id=claim.id;state.orders[id]={id,owner:String(owner),product:product.code,version:product.version,terms:testTerms,qualification:q.draft,answerHash:confirmation,status:'checkout_ready',events:{},release:false,sale:false};state.updates[key]={status:'done',id};return id;
+    });
+   }catch(error){await store.transact(state=>{if(state.updates[key]?.id===claim.id&&state.updates[key].status==='pending')state.updates[key].status='uncertain';});throw error;}
+  },
   realPayment(){fail('commercial_payment_blocked');},realDelivery(){fail('commercial_delivery_blocked');},
   async payment(owner,id,e){return store.transact(state=>{const o=order(state,owner,id);if(e.provider!=='qa_simulator'||e.amount!==o.terms.amount||e.currency!==o.terms.currency||e.orderId!==id||e.owner!==String(owner))fail('payment_mismatch');return event(o,'payment:'+e.id,()=>{if(!['checkout_ready','payment_pending'].includes(o.status))fail('payment_state');if(o.status==='payment_pending'&&o.pendingPayment!==e.id&&e.reconciles!==o.pendingPayment)fail('payment_reconciliation_required');if(e.status==='uncertain'){o.pendingPayment=e.id;o.status='payment_pending';}else if(e.status==='declined'){o.status='checkout_ready';delete o.pendingPayment;}else if(e.status==='confirmed'){if(state.payments[e.id])fail('payment_duplicate');state.payments[e.id]=id;o.paymentId=e.id;o.status='paid';}else fail('invalid_payment_status');return o.status;});});},
   async generate(owner,id){const draft=await store.transact(state=>{const o=order(state,owner,id);if(o.status==='document_ready'||o.status==='delivered')return null;if(o.status!=='paid')fail('generation_state');o.status='generating';return o.qualification;});if(!draft)return;try{const bytes=await renderDocx(draft.text,'ТЕСТОВЫЙ ОБРАЗЕЦ. НЕ ДЛЯ ПРИМЕНЕНИЯ');if(!isDocx(bytes))fail('invalid_docx');await store.transact(state=>{const o=order(state,owner,id);o.docx=bytes.toString('base64');o.docxHash=hash(bytes);o.documentHash=draft.documentHash;o.status='document_ready';});}catch{await store.transact(state=>{order(state,owner,id).status='blocked';});fail('generation_failed');}},
-  async deliver(owner,id,eventId){const payload=await store.transact(state=>{const o=order(state,owner,id);if(Object.hasOwn(o.events,'delivery:'+eventId))return {cached:o.events['delivery:'+eventId]};if(!['document_ready','delivered'].includes(o.status)||!o.paymentId||o.refundStatus)fail('delivery_state');const bytes=Buffer.from(o.docx,'base64');if(hash(bytes)!==o.docxHash)fail('docx_integrity');o.status='delivery_pending';return {bytes,filename:`Pretenziya_vozvrat_avansa_${id}.docx`,hash:o.docxHash};});if(payload.cached)return payload.cached;let receipt;try{receipt=await transport.sendTestDocument(owner,payload.bytes,payload.filename);if(!receipt?.message_id||String(receipt.chat?.id)!==String(owner)||receipt.docxHash&&receipt.docxHash!==payload.hash)fail('receipt_invalid');}catch{await store.transact(state=>{order(state,owner,id).status='delivery_uncertain';});return {status:'delivery_uncertain'};}return store.transact(state=>{const o=order(state,owner,id);if(o.status!=='delivery_pending')fail('delivery_state');o.status='delivered';const result={status:o.status,messageId:receipt.message_id,docxHash:payload.hash,...(receipt.file_unique_id?{fileUniqueId:receipt.file_unique_id,fileName:receipt.file_name,fileSize:receipt.file_size}:{})};o.events['delivery:'+eventId]=result;return result;});},
+  async deliver(owner,id,eventId){
+   if(typeof eventId!=='string'||!eventId)fail('delivery_event_required');
+   const key='delivery:'+eventId;
+   const payload=await store.transact(state=>{
+    const o=order(state,owner,id),existing=o.events[key];
+    if(existing)return {cached:existing};
+    if(!['document_ready','delivered'].includes(o.status)||!o.paymentId||o.refundStatus||o.release!==false||o.sale!==false||o.terms.currency!=='TEST')fail('delivery_state');
+    const bytes=Buffer.from(o.docx,'base64');if(hash(bytes)!==o.docxHash)fail('docx_integrity');
+    const attemptId=randomUUID();const entry={status:'pending',attemptId,docxHash:o.docxHash,createdAt:new Date().toISOString()};
+    o.events[key]=entry;o.status='delivery_pending';return {bytes:bytes.toString('base64'),filename:`Pretenziya_vozvrat_avansa_${id}.docx`,hash:o.docxHash,attemptId};
+   });
+   if(payload.cached)return payload.cached;
+   const checkpoint=async receipt=>store.transact(state=>{
+    const o=order(state,owner,id),entry=o.events[key];if(o.status!=='delivery_pending'||entry?.attemptId!==payload.attemptId)fail('delivery_claim_lost');
+    if(!receipt.privateRecipientVerified||!Number.isSafeInteger(receipt.messageId)||receipt.messageId<=0)fail('receipt_invalid');
+    entry.receipt=structuredClone(receipt);entry.status='telegram_response_received';return entry;
+   });
+   try{
+    const receipt=await transport.sendTestDocument(owner,Buffer.from(payload.bytes,'base64'),payload.filename,{onProgress:checkpoint});
+    if(receipt?.status!=='verified'||receipt.downloadVerified!==true||receipt.privateRecipientVerified!==true||receipt.docxHash!==payload.hash||!Number.isSafeInteger(receipt.messageId))fail('receipt_invalid');
+    return await store.transact(state=>{
+     const o=order(state,owner,id),entry=o.events[key];if(o.status!=='delivery_pending'||entry?.attemptId!==payload.attemptId||entry.receipt?.messageId!==receipt.messageId)fail('delivery_claim_lost');
+     o.status='delivered';entry.status='verified';entry.receipt=structuredClone(receipt);entry.completedAt=new Date().toISOString();return entry;
+    });
+   }catch(error){
+    const code=typeof error.message==='string'&&/^[A-Z0-9_]{3,80}$/.test(error.message)?error.message:'DELIVERY_UNCERTAIN';
+    try{return await store.transact(state=>{const o=order(state,owner,id),entry=o.events[key];if(entry?.attemptId!==payload.attemptId)fail('delivery_claim_lost');if(entry.status==='verified')return entry;o.status='delivery_uncertain';entry.status='uncertain';entry.errorCode=code;return entry;});}catch{return {status:'uncertain',errorCode:'DELIVERY_STATE_UNCERTAIN'};}
+   }
+  },
   async support(owner,id,category,eventId){return store.transact(state=>{const o=order(state,owner,id);return event(o,'support:'+eventId,()=>{const ticket=randomUUID();state.tickets[ticket]={orderId:id,category};return {ticket,status:'registered'};});});},
   async refund(owner,id,eventId){return store.transact(state=>{const o=order(state,owner,id);return event(o,'refund:'+eventId,()=>{if(!o.paymentId||o.refundStatus||['generating','delivery_pending','delivery_uncertain'].includes(o.status))fail('refund_state');o.refundStatus='pending';o.status='refund_pending';return {status:o.status};});});},
   async confirmRefund(owner,id,eventId,confirmation){return store.transact(state=>{const o=order(state,owner,id);return event(o,'refund_confirmation:'+eventId,()=>{if(o.refundStatus!=='pending'||confirmation.provider!=='qa_simulator'||confirmation.amount!==o.terms.amount||confirmation.currency!==o.terms.currency||confirmation.orderId!==id||!confirmation.operationId)fail('refund_mismatch');o.refundStatus='confirmed';o.status='refunded';o.refundId=confirmation.operationId;return {status:o.status,operationId:o.refundId,amount:o.terms.amount};});});},
-  async get(owner,id){return store.transact(state=>{const o=order(state,owner,id);return {id,status:o.status,product:o.product,version:o.version,docxHash:o.docxHash,release:o.release,sale:o.sale};});}
+  async get(owner,id){return store.transact(state=>{const o=order(state,owner,id);return {id,status:o.status,product:o.product,version:o.version,docxHash:o.docxHash,release:o.release,sale:o.sale};});},
+  async list(owner){guard(owner);return store.transact(state=>Object.values(state.orders).filter(o=>o.owner===String(owner)).map(o=>({id:o.id,status:o.status,docxHash:o.docxHash})));}
  };
 }
 
