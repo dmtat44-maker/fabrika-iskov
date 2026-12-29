@@ -54,9 +54,10 @@ export function createQuestionnaireRouter({store,allowedOwners}){
     const result=assessAnswers(session.answers,session.groups);session.screen='06';return save({screen:'06',status:result.status,reason:result.reason??null,confirmation:session.confirmation});
    }
    // Commercial checkout is not enabled. The QA event service is server-side only.
-   if(answer==='Оплатить'||answer==='Перейти к оплате'||answer==='Получить PDF')return screen('12');
+   if(answer==='Оплатить'||answer==='Перейти к оплате'||answer==='Получить DOCX'||answer==='Получить PDF')return screen('12');
    return save({screen:session.screen,status:'blocked',reason:'unsupported_or_unapproved_action',testLabel:testTerms.label});
   });
  };
 }
+
 
