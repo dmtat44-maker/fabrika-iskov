@@ -20,7 +20,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: Mandatory recovery proof and source-only candidate build
+      - name: Mandatory DEC-026 recovery proof and candidate build
         env:
           GH_READ_TOKEN: ${{ github.token }}
         run: |
@@ -28,9 +28,11 @@ jobs:
           python3 - <<'PY'
           import os,json,hashlib,zipfile,base64,urllib.request,pathlib,subprocess
           root=pathlib.Path('legal-assistant'); manifest=root/'fi013test-rollback-verification.json';archive=root/'fi013test-rollback-source.zip'
-          if not manifest.is_file() or not archive.is_file():raise SystemExit('ROLLBACK_DEPLOYMENT_17_PACKAGE_MISSING')
+          encoded=root/'fi013test-rollback-source.zip.b64'
+          if not manifest.is_file() or not encoded.is_file():raise SystemExit('ROLLBACK_DEPLOYMENT_17_PACKAGE_MISSING')
+          archive.write_bytes(base64.b64decode(encoded.read_text().strip(),validate=True))
           proof=json.loads(manifest.read_text());digest=lambda b:hashlib.sha256(b).hexdigest()
-          if proof.get('deploymentId')!=17 or proof.get('verifiedOriginalDeploymentBundle') is not True or not proof.get('provenanceReference') or digest(archive.read_bytes())!=proof.get('archiveSha256'):raise SystemExit('ROLLBACK_PROVENANCE_UNCONFIRMED')
+          if proof.get('deploymentId')!=17 or proof.get('verifiedOriginalDeploymentBundle') is not False or proof.get('approvedReconstructedBundleDEC026') is not True or proof.get('localStage1Result')!='ROLLBACK READY' or proof.get('archiveSha256')!='3d127dcc6506690f3487f642bc6d143eaabfdefb6068c26400bdea12cb533c7e' or not proof.get('provenanceReference') or digest(archive.read_bytes())!=proof.get('archiveSha256'):raise SystemExit('ROLLBACK_PROVENANCE_UNCONFIRMED')
           with zipfile.ZipFile(archive) as z:
             names=z.namelist()
             if len(names)!=len(set(names)) or any(n.startswith('/') or '..' in pathlib.PurePosixPath(n).parts for n in names):raise SystemExit('ROLLBACK_ARCHIVE_INVALID')
@@ -84,7 +86,7 @@ jobs:
           async function waitDeployment(id){for(let i=0;i<30;i++){const f=await metadata();if(f.current_deployment?.id===id&&f.current_deployment.status==='failed')throw new SafeError('DEPLOY_FAILED');if(f.active_deployment?.id===id&&f.active_deployment.status==='completed')return f;await sleep(3000);}throw new SafeError('DEPLOY_UNCONFIRMED');}
           async function deploy(zip,environment){const r=await api(fn+'/deployments',{zip:zip.toString('base64'),environment});const id=r.deployment?.id??r.id;check(Number.isSafeInteger(id),'DEPLOY_ID_MISSING');return id;}
           try{
-            check(token&&key&&/^\d+$/.test(runId),'QA_SECRETS_MISSING');const before=await metadata();check(before.active_deployment?.id===17&&before.active_deployment.status==='completed','BASELINE_CHANGED');await identity();result.baselineDeployment=17;result.identityVerified=true;
+            check(token&&key&&/^\d+$/.test(runId),'QA_SECRETS_MISSING');const before=await metadata();check(before.current_deployment?.id===17&&before.active_deployment?.id===17&&before.active_deployment.status==='completed'&&before.current_deployment.status==='completed'&&before.active_deployment.runtime==='nodejs24'&&before.active_deployment.memory_mib===2048,'BASELINE_CHANGED');const expected=['FI_ORGANIZER_QA','FI_PCC_GOOGLE_READONLY_JSON','FI_TEST_AUTH','FI_TEST_TOKEN','FI_TEST_WEBHOOK_SECRET'];check(JSON.stringify([...before.active_deployment.environment].sort())===JSON.stringify(expected)&&JSON.stringify([...before.active_deployment.secrets].sort())===JSON.stringify(expected),'BASELINE_ENVIRONMENT_CHANGED');await identity();result.baselineDeployment=17;result.identityVerified=true;
             const branchMeta=(await api('/branches/'+branch)).branch;check(branchMeta.id===branch&&branchMeta.default===false&&branchMeta.primary!==true,'QA_BRANCH_GUARD');
             const rollback=await readFile('legal-assistant/fi013test-rollback-source.zip');const candidate=await readFile('/tmp/fi019-dec025/candidate.zip');
             result.stage='seed';const ownerPool=await connection('neondb_owner'),facts=await connection('fi019_v101_facts_login'),app=await connection('fi019_v101_app_login'),final=await connection('fi019_v101_final_login');
