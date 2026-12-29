@@ -34,13 +34,17 @@ jobs:
           archive.write_bytes(base64.b64decode(encoded.read_text().strip(),validate=True))
           proof=json.loads(manifest.read_text());digest=lambda b:hashlib.sha256(b).hexdigest()
           if proof.get('deploymentId')!=17 or proof.get('verifiedOriginalDeploymentBundle') is not False or proof.get('approvedReconstructedBundleDEC026') is not True or proof.get('localStage1Result')!='ROLLBACK READY' or proof.get('archiveSha256')!='3d127dcc6506690f3487f642bc6d143eaabfdefb6068c26400bdea12cb533c7e' or not proof.get('provenanceReference') or digest(archive.read_bytes())!=proof.get('archiveSha256'):raise SystemExit('ROLLBACK_PROVENANCE_UNCONFIRMED')
-          if proof.get('preflightFailedRunId')!=52564100074:raise SystemExit('PREVIOUS_PREFLIGHT_RUN_NOT_BOUND')
+          if proof.get('preflightFailedRunId')!=52564100074 or proof.get('rejectedDeploymentRunId')!=52565364336:raise SystemExit('PREVIOUS_PREFLIGHT_RUN_NOT_BOUND')
           prior='https://api.github.com/repos/dmtat44-maker/fabrika-iskov/actions/runs/52564100074/jobs'
           request=urllib.request.Request(prior,headers={'Authorization':'Bearer '+os.environ['GH_READ_TOKEN'],'Accept':'application/vnd.github+json'})
           with urllib.request.urlopen(request,timeout=30) as resp:jobs=json.load(resp)['jobs']
           if len(jobs)!=1 or jobs[0]['conclusion']!='failure':raise SystemExit('PREVIOUS_RUN_NOT_FAILED')
           steps={s['name']:s['conclusion'] for s in jobs[0]['steps']}
           if steps.get('Mandatory DEC-026 recovery proof and candidate build')!='failure' or steps.get('One guarded QA deployment and integrated client readback')!='skipped':raise SystemExit('PREVIOUS_DEPLOY_NOT_PROVEN_SKIPPED')
+          prior='https://api.github.com/repos/dmtat44-maker/fabrika-iskov/actions/runs/52565364336/jobs'
+          request=urllib.request.Request(prior,headers={'Authorization':'Bearer '+os.environ['GH_READ_TOKEN'],'Accept':'application/vnd.github+json'})
+          with urllib.request.urlopen(request,timeout=30) as resp:jobs=json.load(resp)['jobs']
+          if len(jobs)!=1 or jobs[0]['conclusion']!='failure':raise SystemExit('PREVIOUS_DEPLOY_REQUEST_NOT_FAILED')
           with zipfile.ZipFile(archive) as z:
             names=z.namelist()
             if len(names)!=len(set(names)) or any(n.startswith('/') or '..' in pathlib.PurePosixPath(n).parts for n in names):raise SystemExit('ROLLBACK_ARCHIVE_INVALID')
@@ -75,11 +79,12 @@ jobs:
         run: |
           node --input-type=module <<'JS'
           import {readFile,mkdir,writeFile} from 'node:fs/promises';
-          import {prepareQaCase} from './legal-assistant/mvp-client-qa-review.mjs';
+          import {createQaReviewLookup,qaAnswers} from './legal-assistant/mvp-client-qa-review.mjs';
+          import {requestDigest} from './legal-assistant/contractor-calculation-v10.mjs';
           import {createNeonQaStore} from './legal-assistant/mvp-client-neon-store.mjs';
           const project='winter-bonus-54939231',branch='br-frosty-bar-bhvdo1yn',endpoint='ep-steep-sunset-bha555bk',host=endpoint+'.c-10.eu-central-1.aws.neon.tech';
           const base='https://console.neon.tech/api/v2/projects/'+project,fn='/branches/'+branch+'/functions/fi013test',url='https://br-frosty-bar-bhvdo1yn-fi013test.compute.c-10.eu-central-1.aws.neon.tech';
-          const token=process.env.BOT_TOKEN,key=process.env.NEON_KEY,runId=process.env.QA_RUN_ID,scope='qa-v01-integration-final-'+runId;
+          const token=process.env.BOT_TOKEN,key=process.env.NEON_KEY,runId=process.env.QA_RUN_ID,scope='qa-v01-integration-final-52565364336';
           const result={result:'DEC025_INTEGRATION_FAIL',stage:'configuration',runId,commit:process.env.QA_COMMIT,release:false,sale:false};
           let activeCandidate=null,appStore=null;const newKeys=['FI019_V101_APP_URL','FI019_MVP_QA_ENABLED','FI019_MVP_QA_SCOPE','FI019_MVP_QA_UNTIL'];
           class SafeError extends Error{constructor(code){super(code);this.code=code;}}
@@ -92,19 +97,21 @@ jobs:
           const metadata=async()=>{const r=await api(fn);return r.function??r;};
           async function connection(role){const q=new URLSearchParams({branch_id:branch,endpoint_id:endpoint,database_name:'neondb',role_name:role,pooled:'false'});const r=await api('/connection_uri?'+q);const u=new URL(r.uri);check(u.hostname===host&&decodeURIComponent(u.username)===role&&u.pathname==='/neondb','QA_ROLE_CONNECTION_GUARD');return {uri:r.uri,async query(query,params=[]){const j=await json('https://'+host+'/sql',{method:'POST',headers:{'Content-Type':'application/json','Neon-Connection-String':r.uri},body:JSON.stringify({query,params})},'QA_SQL');check(Array.isArray(j.rows),'QA_SQL_ROWS');return {rows:j.rows};}};}
           async function waitDeployment(id){for(let i=0;i<30;i++){const f=await metadata();if(f.current_deployment?.id===id&&f.current_deployment.status==='failed')throw new SafeError('DEPLOY_FAILED');if(f.active_deployment?.id===id&&f.active_deployment.status==='completed')return f;await sleep(3000);}throw new SafeError('DEPLOY_UNCONFIRMED');}
-          async function deploy(zip,environment){const r=await api(fn+'/deployments',{zip:zip.toString('base64'),environment});const id=r.deployment?.id??r.id;check(Number.isSafeInteger(id),'DEPLOY_ID_MISSING');return id;}
+          async function deploy(zip,environment){const form=new FormData();form.append('zip',new Blob([zip],{type:'application/zip'}),'bundle.zip');form.append('environment',JSON.stringify(environment));const r=await json(base+fn+'/deployments',{method:'POST',headers:{Authorization:'Bearer '+key},body:form},'NEON_DEPLOY_MULTIPART');const id=r.deployment?.id??r.id;check(Number.isSafeInteger(id),'DEPLOY_ID_MISSING');return id;}
           try{
             check(token&&key&&/^\d+$/.test(runId),'QA_SECRETS_MISSING');const before=await metadata();check(before.current_deployment?.id===17&&before.active_deployment?.id===17&&before.active_deployment.status==='completed'&&before.current_deployment.status==='completed'&&before.active_deployment.runtime==='nodejs24'&&before.active_deployment.memory_mib===2048,'BASELINE_CHANGED');const expected=['FI_ORGANIZER_QA','FI_PCC_GOOGLE_READONLY_JSON','FI_TEST_AUTH','FI_TEST_TOKEN','FI_TEST_WEBHOOK_SECRET'];check(JSON.stringify([...before.active_deployment.environment].sort())===JSON.stringify(expected)&&JSON.stringify([...before.active_deployment.secrets].sort())===JSON.stringify(expected),'BASELINE_ENVIRONMENT_CHANGED');await identity();result.baselineDeployment=17;result.identityVerified=true;
             const branchMeta=(await api('/branches/'+branch)).branch;check(branchMeta.id===branch&&branchMeta.default===false&&branchMeta.primary!==true,'QA_BRANCH_GUARD');
             const rollback=await readFile('legal-assistant/fi013test-rollback-source.zip');const candidate=await readFile('/tmp/fi019-dec025/candidate.zip');
             result.stage='seed';const ownerPool=await connection('neondb_owner'),facts=await connection('fi019_v101_facts_login'),app=await connection('fi019_v101_app_login'),final=await connection('fi019_v101_final_login');
             const owners=await ownerPool.query('SELECT owner_id::text AS owner FROM fi_organizer.owner_config WHERE singleton=true');check(owners.rows.length===1&&/^[1-9]\d{0,15}$/.test(owners.rows[0].owner),'QA_OWNER_INVALID');const owner=owners.rows[0].owner;
-            const fixture=JSON.parse((await readFile('legal-assistant/mvp-client-test-fixture.json','utf8')).replace(/^\uFEFF/,'')).fixture;
-            result.seed=await prepareQaCase({factsPool:facts,appPool:app,finalPool:final,fixture,scope,owner,token,runId});appStore=createNeonQaStore(app,scope);
+            const role=await app.query('SELECT current_user::text AS role,session_user::text AS login');check(role.rows.length===1&&role.rows[0].role==='fi019_v101_app_login'&&role.rows[0].login==='fi019_v101_app_login','QA_RESUME_ROLE_GUARD');
+            const review=await createQaReviewLookup({pool:app,scope,token})(owner,requestDigest({answers:qaAnswers,groups:{}}));check(review?.verified===true&&review.contractId==='QA-V104-DEC025-INTEGRATION-52565364336','QA_EXISTING_CASE_NOT_VALID');
+            appStore=createNeonQaStore(app,scope);await appStore.transact(state=>{check(state.qaClosed===true&&Object.keys(state.orders).length===0&&Object.keys(state.payments).length===0&&Object.keys(state.tickets).length===0&&Object.keys(state.sessions).length===0,'QA_RESUME_STATE_GUARD');});
+            result.seed={scope,contractId:review.contractId,reused:true,documentHash:'77468a398e28cc37d47b49a3bb4ce96bb811f72b9a0179faafb965e2c138191e',release:false,sale:false};
             result.stage='deploy';const until=new Date(Date.now()+20*60*1000).toISOString();
             activeCandidate=await deploy(candidate,{FI019_V101_APP_URL:app.uri,FI019_MVP_QA_ENABLED:'true',FI019_MVP_QA_SCOPE:scope,FI019_MVP_QA_UNTIL:until});
             const after=await waitDeployment(activeCandidate);check(before.active_deployment.environment.every(k=>after.active_deployment.environment.includes(k)),'LEGACY_ENVIRONMENT_MISSING');await identity();result.deployment=activeCandidate;
-            result.stage='client_window';console.log('QA_READY '+JSON.stringify({scope,until,runId,deployment:activeCandidate}));
+            await appStore.transact(state=>{check(state.qaClosed===true&&Object.keys(state.orders).length===0,'QA_REOPEN_GUARD');state.qaClosed=false;});result.stage='client_window';console.log('QA_READY '+JSON.stringify({scope,until,runId,deployment:activeCandidate}));
             for(let i=0;i<110;i++){
               const snapshot=await appStore.transact(state=>{const orders=Object.values(state.orders);const tickets=Object.values(state.tickets).filter(t=>t.route==='FI-017');return {orders,tickets,paymentCount:Object.keys(state.payments).length};});
               const order=snapshot.orders[0],receipts=order?Object.values(order.events).filter(e=>e.status==='verified'&&e.receipt?.downloadVerified):[];
