@@ -4,5 +4,6 @@
   "approvedReconstructedBundleDEC026": true,
   "localStage1Result": "ROLLBACK READY",
   "archiveSha256": "3d127dcc6506690f3487f642bc6d143eaabfdefb6068c26400bdea12cb533c7e",
-  "provenanceReference": "DEC-026 stage 1 evidence SHA-256 03c3600b0812c473dc9d753007280c40a618690764eae0a64899b47b925067b5"
+  "provenanceReference": "DEC-026 stage 1 evidence SHA-256 03c3600b0812c473dc9d753007280c40a618690764eae0a64899b47b925067b5",
+  "preflightFailedRunId": 52564100074
 }
