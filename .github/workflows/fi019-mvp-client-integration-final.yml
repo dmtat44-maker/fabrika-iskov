@@ -5,6 +5,7 @@ on:
     paths: ['legal-assistant/fi013test-rollback-verification.json']
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: fi019-dec025-client-integration-final
   cancel-in-progress: false
@@ -24,7 +25,7 @@ jobs:
         env:
           GH_READ_TOKEN: ${{ github.token }}
         run: |
-          test "$(git diff --name-status HEAD^ HEAD -- legal-assistant/fi013test-rollback-verification.json | cut -f1)" = A
+          test "$(git diff --name-status HEAD^ HEAD -- legal-assistant/fi013test-rollback-verification.json | cut -f1)" = M
           python3 - <<'PY'
           import os,json,hashlib,zipfile,base64,urllib.request,pathlib,subprocess
           root=pathlib.Path('legal-assistant'); manifest=root/'fi013test-rollback-verification.json';archive=root/'fi013test-rollback-source.zip'
@@ -33,10 +34,17 @@ jobs:
           archive.write_bytes(base64.b64decode(encoded.read_text().strip(),validate=True))
           proof=json.loads(manifest.read_text());digest=lambda b:hashlib.sha256(b).hexdigest()
           if proof.get('deploymentId')!=17 or proof.get('verifiedOriginalDeploymentBundle') is not False or proof.get('approvedReconstructedBundleDEC026') is not True or proof.get('localStage1Result')!='ROLLBACK READY' or proof.get('archiveSha256')!='3d127dcc6506690f3487f642bc6d143eaabfdefb6068c26400bdea12cb533c7e' or not proof.get('provenanceReference') or digest(archive.read_bytes())!=proof.get('archiveSha256'):raise SystemExit('ROLLBACK_PROVENANCE_UNCONFIRMED')
+          if proof.get('preflightFailedRunId')!=52564100074:raise SystemExit('PREVIOUS_PREFLIGHT_RUN_NOT_BOUND')
+          prior='https://api.github.com/repos/dmtat44-maker/fabrika-iskov/actions/runs/52564100074/jobs'
+          request=urllib.request.Request(prior,headers={'Authorization':'Bearer '+os.environ['GH_READ_TOKEN'],'Accept':'application/vnd.github+json'})
+          with urllib.request.urlopen(request,timeout=30) as resp:jobs=json.load(resp)['jobs']
+          if len(jobs)!=1 or jobs[0]['conclusion']!='failure':raise SystemExit('PREVIOUS_RUN_NOT_FAILED')
+          steps={s['name']:s['conclusion'] for s in jobs[0]['steps']}
+          if steps.get('Mandatory DEC-026 recovery proof and candidate build')!='failure' or steps.get('One guarded QA deployment and integrated client readback')!='skipped':raise SystemExit('PREVIOUS_DEPLOY_NOT_PROVEN_SKIPPED')
           with zipfile.ZipFile(archive) as z:
             names=z.namelist()
             if len(names)!=len(set(names)) or any(n.startswith('/') or '..' in pathlib.PurePosixPath(n).parts for n in names):raise SystemExit('ROLLBACK_ARCHIVE_INVALID')
-            if digest(z.read('index.mjs'))!='9409db0e0fce6c65d82b4d1d9ab6ff188977151ce27beff432108639164ec9d5' or digest(z.read('organizer.mjs'))!='d36d0c5f1d08ac2a2c63a20065c54cc868f3a8277aa95efea5d325e20619f8e3':raise SystemExit('ROLLBACK_SOURCE_MISMATCH')
+            if digest(z.read('index.mjs'))!='9409db0e0fce6c65d82b4d1d9ab6ff188977151ce27befe432108639164ec9d5' or digest(z.read('organizer.mjs'))!='d36d0c5f1d08ac2a2c63a20065c54cc868f3a8277aa95efea5d325e20619f8e3':raise SystemExit('ROLLBACK_SOURCE_MISMATCH')
           endpoint='https://api.github.com/repos/dmtat44-maker/fabrika-iskov/contents/.github/workflows/fi024-restore-baseline.yml?ref=a5e33ca077b0b6a166a9a73975963219312a6c55'
           try:
             request=urllib.request.Request(endpoint,headers={'Authorization':'Bearer '+os.environ['GH_READ_TOKEN'],'Accept':'application/vnd.github+json'})
