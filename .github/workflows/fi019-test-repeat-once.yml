@@ -1,0 +1,164 @@
+name: FI-019 one authorized TEST DOCX repeat (proposal)
+on:
+  push:
+    branches: ['fi019-mvp-client-v01-qa']
+    paths: ['.github/workflows/fi019-test-repeat-once.yml']
+permissions:
+  contents: read
+concurrency:
+  group: fi019-test-repeat-once
+  cancel-in-progress: false
+jobs:
+  isolated-test-delivery:
+    if: github.ref == 'refs/heads/fi019-mvp-client-v01-qa' && github.event.before == '9fdd765e8df1d59369dff6744f00bd7bbd9bab37' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Execute one separately authorized TEST repeat only
+        env:
+          BOT_TOKEN: ${{ secrets.FI_TEST_TELEGRAM_BOT_TOKEN }}
+          NEON_KEY: ${{ secrets.FI_NEON_API_KEY }}
+          REPEAT_RUN_ID: ${{ github.run_id }}
+          REPEAT_COMMIT: ${{ github.sha }}
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import {createHash} from 'node:crypto';
+          import {mkdir,writeFile,rename} from 'node:fs/promises';
+          const project='winter-bonus-54939231',branch='br-frosty-bar-bhvdo1yn';
+          const endpoint='ep-steep-sunset-bha555bk',host=endpoint+'.c-10.eu-central-1.aws.neon.tech';
+          const functionUrl='https://br-frosty-bar-bhvdo1yn-fi013test.compute.c-10.eu-central-1.aws.neon.tech';
+          const webhookUrl=functionUrl+'/webhook-test';
+          const expectedBot='fabrikaIskovTestBot'.toLowerCase();
+          const scope='qa-v01-docx-20261228',orderId='46e72abf-62ab-479d-969c-2470e189eef2';
+          const expectedDocxHash='7f513081c0dd73db4893890e476123eea82385ab5a95b9cc2fe68cd28efd6a6d';
+          const expectedDocumentHash='9c9c02fc29700d2adda9ae7bd6f3ebeec22f3c575f473e8da07b0972fbaf68f0';
+          const label='ТЕСТОВЫЙ ОБРАЗЕЦ. НЕ ДЛЯ ПРИМЕНЕНИЯ';
+          const filename='Pretenziya_vozvrat_avansa_'+orderId+'.docx';
+          const token=process.env.BOT_TOKEN,key=process.env.NEON_KEY;
+          const proof={result:'TEST_REPEAT_FAIL',runId:process.env.REPEAT_RUN_ID,commit:process.env.REPEAT_COMMIT,stage:'configuration',priorRunId:'52462313632',firstDelivery:'independent_owner_file_sha256_confirmed',scope,syntheticOrderId:orderId,release:false,sale:false,sendAttempts:0,receipts:[]};
+          class SafeError extends Error{constructor(code){super(code);this.code=code;}}
+          const check=(condition,code)=>{if(!condition)throw new SafeError(code);};
+          const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
+          async function request(url,options={},code='HTTP'){
+            let response;try{response=await fetch(url,{...options,redirect:'error',signal:AbortSignal.timeout(25000)});}catch{throw new SafeError(code+'_NETWORK_OR_TIMEOUT');}
+            check(response.ok,code+'_HTTP_'+response.status);return response;
+          }
+          async function json(url,options,code){
+            const response=await request(url,options,code);
+            let value;try{value=await response.json();}catch{throw new SafeError(code+'_INVALID_JSON');}return value;
+          }
+          const neonRoot='https://console.neon.tech/api/v2/projects/'+project;
+          const neonHeaders={Authorization:'Bearer '+key};
+          const neon=async(path)=>json(neonRoot+path,{headers:neonHeaders},'NEON_API');
+          async function telegram(method,body){
+            const result=await json('https://api.telegram.org/bot'+token+'/'+method,{method:'POST',body:body??new URLSearchParams()},'TELEGRAM_'+method.toUpperCase());
+            check(result?.ok===true&&result.result,'TELEGRAM_'+method.toUpperCase()+'_API_ERROR');return result.result;
+          }
+          async function inspectBot(){
+            const me=await telegram('getMe');
+            check(me.is_bot===true&&String(me.username??'').toLowerCase()===expectedBot&&Number.isSafeInteger(me.id),'TEST_BOT_IDENTITY_MISMATCH');
+            const info=await telegram('getWebhookInfo');
+            check(info.url===webhookUrl&&Array.isArray(info.allowed_updates)&&info.allowed_updates.includes('callback_query')&&info.allowed_updates.includes('message'),'TEST_WEBHOOK_NOT_ISOLATED');
+            return {bot:me.username,webhook:'qa-fi013test/webhook-test',callbackQuery:true,message:true};
+          }
+          // Write sanitized checkpoints atomically before an external send and immediately after a response.
+          async function checkpoint(){
+            await mkdir('repeat-proof',{recursive:true});
+            await writeFile('repeat-proof/PROOF.tmp',JSON.stringify(proof,null,2)+'\n');
+            await rename('repeat-proof/PROOF.tmp','repeat-proof/PROOF.json');
+          }
+          const nonempty=value=>typeof value==='string'&&value.length>0;
+          const sizeStatus=(value,expected)=>value===undefined?'not_reported':Number.isSafeInteger(value)&&value>=0?(value===expected?'match':'mismatch'):'invalid';
+          const nameStatus=value=>value===undefined?'not_reported':value===filename?'exact':value==='Pretenziya_vozvrat_avansa_'+orderId.replaceAll('-','_')+'.docx'?'normalized_uuid_separators':'unexpected';
+          async function sendAndVerify(owner,bytes,sequence){
+            const form=new FormData();form.set('chat_id',owner);form.set('caption',label);form.set('document',new Blob([bytes],{type:'application/vnd.openxmlformats-officedocument.wordprocessingml.document'}),filename);
+            proof.stage='send_'+sequence;proof.sendAttempts++;await checkpoint();
+            const message=await telegram('sendDocument',form);
+            proof.stage='receipt_'+sequence;
+            const doc=message.document;
+            const diagnostic={messageIdValid:Number.isSafeInteger(message.message_id)&&message.message_id>0,recipientMatches:String(message.chat?.id)===owner,privateChat:message.chat?.type==='private',documentPresent:!!doc&&typeof doc==='object'&&!Array.isArray(doc),fileName:nameStatus(doc?.file_name),fileSize:sizeStatus(doc?.file_size,bytes.length),fileIdPresent:nonempty(doc?.file_id),fileUniqueIdPresent:nonempty(doc?.file_unique_id),mimeType:doc?.mime_type===undefined?'not_reported':doc.mime_type==='application/vnd.openxmlformats-officedocument.wordprocessingml.document'?'expected':'other'};
+            proof.responseDiagnostics=diagnostic;
+            if(!diagnostic.messageIdValid||!diagnostic.recipientMatches||!diagnostic.privateChat){await checkpoint();throw new SafeError('TEST_RECEIPT_CHAT_MISMATCH');}
+            // Capture the validated message ID before any document metadata guard. It is provisional until the hash passes.
+            const receipt={sequence,messageId:message.message_id,requestedFileName:filename,fileSize:bytes.length,privateRecipientVerified:true,status:'telegram_response_received',metadata:diagnostic,docxHash:null,downloadVerified:false};
+            proof.receipts.push(receipt);await checkpoint();
+            check(diagnostic.documentPresent,'TEST_RECEIPT_DOCUMENT_MISSING');
+            check(diagnostic.fileName!=='unexpected','TEST_RECEIPT_FILENAME_UNEXPECTED');
+            check(['match','not_reported'].includes(diagnostic.fileSize),'TEST_RECEIPT_SIZE_MISMATCH');
+            check(diagnostic.fileIdPresent,'TEST_RECEIPT_FILE_ID_MISSING');
+            check(diagnostic.fileUniqueIdPresent,'TEST_RECEIPT_FILE_UNIQUE_ID_MISSING');
+            proof.stage='get_file_'+sequence;await checkpoint();
+            const file=await telegram('getFile',new URLSearchParams({file_id:doc.file_id}));
+            const pathValid=typeof file.file_path==='string'&&/^documents\/[A-Za-z0-9_.-]+$/.test(file.file_path)&&!file.file_path.includes('..');
+            receipt.downloadMetadata={pathValid,reportedSize:sizeStatus(file.file_size,bytes.length)};await checkpoint();
+            check(pathValid,'TEST_DOWNLOAD_PATH_INVALID');
+            check(['match','not_reported'].includes(receipt.downloadMetadata.reportedSize),'TEST_DOWNLOAD_REPORTED_SIZE_MISMATCH');
+            proof.stage='download_'+sequence;await checkpoint();
+            const response=await request('https://api.telegram.org/file/bot'+token+'/'+file.file_path,{},'TELEGRAM_DOWNLOAD');
+            const returned=Buffer.from(await response.arrayBuffer());
+            receipt.downloadMetadata.actualSizeMatches=returned.length===bytes.length;receipt.downloadMetadata.actualHashMatches=sha(returned)===expectedDocxHash;await checkpoint();
+            check(receipt.downloadMetadata.actualSizeMatches&&receipt.downloadMetadata.actualHashMatches,'TEST_DOWNLOAD_HASH_MISMATCH');
+            receipt.docxHash=sha(returned);receipt.downloadVerified=true;receipt.status='verified';await checkpoint();
+            return receipt;
+          }
+          try{
+            check(typeof token==='string'&&/^\d{1,16}:[A-Za-z0-9_-]{20,128}$/.test(token),'TEST_TOKEN_REQUIRED');
+            check(typeof key==='string'&&key.length>=16,'NEON_KEY_REQUIRED');
+            proof.stage='getMe_getWebhookInfo';proof.identity=await inspectBot();
+            proof.stage='qa_branch';
+            const metadata=(await neon('/branches/'+branch)).branch;
+            check(metadata?.id===branch&&metadata.default===false&&metadata.primary!==true,'QA_BRANCH_GUARD');
+            const functionData=await neon('/branches/'+branch+'/functions/fi013test');const f=functionData.function??functionData;
+            check(f?.slug==='fi013test'&&f.invocation_url?.replace(/\/$/,'')===functionUrl&&f.active_deployment?.id===17&&f.active_deployment?.status==='completed','FI024_DEPLOYMENT_GUARD');
+            proof.fi024Deployment=17;
+            const health=await json(functionUrl+'/health',{},'FI024_HEALTH');check(health.ok===true&&health.branch_ok===true&&health.mode==='pcc-media-v09','FI024_HEALTH_GUARD');
+            proof.fi024HealthBefore=true;
+            proof.stage='qa_connection';
+            const parameters=new URLSearchParams({branch_id:branch,endpoint_id:endpoint,database_name:'neondb',role_name:'neondb_owner',pooled:'false'});
+            const connection=await neon('/connection_uri?'+parameters.toString());const uri=connection.uri;
+            check(typeof uri==='string','QA_CONNECTION_URI_MISSING');let parsed;try{parsed=new URL(uri);}catch{throw new SafeError('QA_CONNECTION_URI_INVALID');}
+            check(['postgres:','postgresql:'].includes(parsed.protocol)&&parsed.hostname===host&&decodeURIComponent(parsed.username)==='neondb_owner'&&parsed.pathname==='/neondb','QA_CONNECTION_TARGET_MISMATCH');
+            const sql=async(query,params=[])=>{
+              const result=await json('https://'+host+'/sql',{method:'POST',headers:{'Content-Type':'application/json','Neon-Connection-String':uri},body:JSON.stringify({query,params})},'QA_SQL');
+              check(Array.isArray(result.rows),'QA_SQL_ROWS_INVALID');return result.rows;
+            };
+            proof.stage='private_owner';
+            const owners=await sql('SELECT owner_id::text AS owner FROM fi_organizer.owner_config WHERE singleton=true');
+            check(owners.length===1&&/^[1-9]\d{0,15}$/.test(owners[0].owner)&&Number.isSafeInteger(Number(owners[0].owner)),'QA_PRIVATE_OWNER_INVALID');const owner=owners[0].owner;
+            proof.ownerSource='qa.fi_organizer.owner_config.singleton';proof.ownerVerified=true;
+            proof.stage='qa_document_readback';
+            const rows=await sql("WITH qa_order AS (SELECT body->'orders'->($2::text) AS item FROM fi019_mvp_client_qa.state WHERE scope=$1 AND body->>'mode'='qa') SELECT item->>'status' AS status,item->>'docx' AS docx,item->>'docxHash' AS docx_hash,item->>'documentHash' AS document_hash,item->>'release' AS release,item->>'sale' AS sale,item#>>'{terms,currency}' AS currency FROM qa_order",[scope,orderId]);
+            check(rows.length===1,'QA_DOCUMENT_MISSING');const row=rows[0];
+            check(row.status==='document_ready'&&row.release==='false'&&row.sale==='false'&&row.currency==='TEST'&&row.docx_hash===expectedDocxHash&&row.document_hash===expectedDocumentHash&&typeof row.docx==='string','QA_DOCUMENT_NOT_AUTHORIZED');
+            const bytes=Buffer.from(row.docx,'base64');
+            check(bytes.length>=22&&bytes.length<=2*1024*1024&&bytes.readUInt32LE(0)===0x04034b50&&bytes.readUInt32LE(bytes.length-22)===0x06054b50&&bytes.includes(Buffer.from(label))&&sha(bytes)===expectedDocxHash,'QA_DOCX_INTEGRITY');
+            proof.documentHash=expectedDocumentHash;proof.docxHash=expectedDocxHash;proof.fileSize=bytes.length;
+            proof.stage='verify_before_send';await inspectBot();
+            const currentOwner=await sql('SELECT owner_id::text AS owner FROM fi_organizer.owner_config WHERE singleton=true');check(currentOwner.length===1&&currentOwner[0].owner===owner,'QA_OWNER_CHANGED');
+            // The first delivery was independently confirmed by the owner after run 52462313632.
+            // This separately authorized candidate sends only the repeat, never the first document again.
+            const repeat=await sendAndVerify(owner,bytes,2);
+            check(repeat.downloadVerified&&repeat.docxHash===expectedDocxHash,'TEST_REPEAT_HASH_MISMATCH');
+            proof.identicalDownloadedBytes=true;
+            proof.stage='postcheck';await inspectBot();
+            const healthAfter=await json(functionUrl+'/health',{},'FI024_HEALTH');check(healthAfter.ok===true&&healthAfter.branch_ok===true&&healthAfter.mode==='pcc-media-v09','FI024_HEALTH_POSTCHECK');proof.fi024HealthAfter=true;
+            proof.stage='complete';proof.result='TEST_REPEAT_DOCX_DELIVERY_PASS';
+          }catch(error){proof.code=error instanceof SafeError?error.code:'TEST_REPEAT_UNEXPECTED';proof.retryAuthorized=false;process.exitCode=1;}
+          await checkpoint();
+          console.log('TEST_REPEAT_PROOF '+JSON.stringify(proof));
+          JS
+      - name: Preserve sanitized proof only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fi019-test-repeat-sanitized-proof
+          path: repeat-proof/PROOF.json
+          if-no-files-found: warn
+          retention-days: 7
+
+
