@@ -9,5 +9,5 @@ window.FABRIKA_SETTINGS = {
     documents: ""
   },
   // При true форма открывается прямо в окне сайта. При false — по ссылке на страницу Яндекса.
-  embedForms: true
+  embedForms: false
 };
